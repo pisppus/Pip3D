@@ -1,0 +1,913 @@
+#version 450
+layout(local_size_x = 64) in;
+
+struct Node { vec4 lo; vec4 hi; };
+struct Tri { vec3 v0; uint material; vec3 e1; uint n0; vec3 e2; uint n1; vec4 ta; vec2 tb; uint n2; uint spare; };
+struct Material { uvec4 color; uvec4 height; uvec4 emit; vec4 surface; };
+struct Lamp { vec4 pos; vec4 power; vec4 dir; vec4 u; vec4 v; };
+
+const uint kPoint = 0u, kSun = 1u, kRect = 2u, kSpot = 3u, kFace = 4u;
+const uint kAllLamps = 256u, kInner = 0x80000000u;
+
+layout(std430, binding = 0) readonly buffer Nodes { Node nodes[]; };
+layout(std430, binding = 1) readonly buffer Tris { Tri tris[]; };
+layout(std430, binding = 2) readonly buffer Materials { Material materials[]; };
+layout(std430, binding = 3) readonly buffer Texels { uint texels[]; };
+layout(std430, binding = 4) readonly buffer Lamps { Lamp lamps[]; };
+layout(std430, binding = 5) readonly buffer Items { vec4 items[]; };
+layout(std430, binding = 6) buffer Result { vec4 result[]; };
+
+layout(push_constant) uniform Push
+{
+    uint mode; uint first; uint count; uint sampleAt; uint samples; uint lampCount; uint bounces; uint seed; float limit; float exposure; float knee; float spare;
+    vec4 skyTop; vec4 skyHorizon; vec4 skyGround;
+    vec4 eye; vec4 ambient;
+};
+
+const uint kSurface = 0u, kDirect = 1u, kIndirect = 2u, kBlocked = 3u, kView = 4u, kShade = 5u, kGlossy = 6u, kProbe = 7u;
+const uint kAlpha = 1u, kGlass = 2u, kBump = 4u, kTopDown = 8u, kSource = 16u;
+const uint kJitter = 0u, kEye = 1u, kPath = 2u, kLamps = 64u;
+const float kPi = 3.14159265359;
+const float kFar = 1e4;
+
+uint rng;
+uint texelSeed;
+uint sampleIndex;
+
+float next()
+{
+    rng = rng * 747796405u + 2891336453u;
+    uint w = ((rng >> ((rng >> 28u) + 4u)) ^ rng) * 277803737u;
+    return float((w >> 22u) ^ w) * (1.0 / 4294967296.0);
+}
+
+uint mixed(uint v)
+{
+    v = v * 747796405u + 2891336453u;
+    uint w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+uint scramble(uint v, uint key)
+{
+    v = bitfieldReverse(v) + key;
+    v ^= v * 0x6C50B47Cu;
+    v ^= v * 0xB82F1E52u;
+    v ^= v * 0xC7AFE638u;
+    v ^= v * 0x8D22F6E6u;
+    return bitfieldReverse(v);
+}
+
+vec2 draw(uint dimension)
+{
+    uint key = mixed(texelSeed ^ (dimension * 0x9E3779B1u + 0x7F4A7C15u));
+    uint index = scramble(sampleIndex, key), x = bitfieldReverse(index), y = 0u;
+    for (uint v = 0x80000000u; index != 0u; index >>= 1, v ^= v >> 1)
+        if ((index & 1u) != 0u)
+            y ^= v;
+    return vec2(uvec2(scramble(x, mixed(key + 1u)), scramble(y, mixed(key + 2u))) >> 8) * (1.0 / 16777216.0);
+}
+
+vec3 linear(vec3 c)
+{
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 linearFast(vec3 c)
+{
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+vec4 nearest(uvec4 map, vec2 uv, bool topDown)
+{
+    int x = int(floor(uv.x * float(map.y))), y = int(floor((topDown ? uv.y : 1.0 - uv.y) * float(map.z)));
+    int w = int(map.y), h = int(map.z);
+    x = (x % w + w) % w;
+    y = (y % h + h) % h;
+    return unpackUnorm4x8(texels[map.x + uint(y * w + x)]);
+}
+
+vec4 texel(uvec4 map, int x, int y)
+{
+    int w = int(map.y), h = int(map.z);
+    x = (x % w + w) % w;
+    y = (y % h + h) % h;
+    return unpackUnorm4x8(texels[map.x + uint(y * w + x)]);
+}
+
+vec4 fetch(uvec4 map, vec2 uv, bool srgb, bool topDown)
+{
+    float px = uv.x * float(map.y) - 0.5, py = (topDown ? uv.y : 1.0 - uv.y) * float(map.z) - 0.5;
+    int x = int(floor(px)), y = int(floor(py));
+    float fx = px - float(x), fy = py - float(y);
+    vec4 a = texel(map, x, y), b = texel(map, x + 1, y), c = texel(map, x, y + 1), d = texel(map, x + 1, y + 1);
+    if (srgb)
+    {
+        a.rgb = linear(a.rgb);
+        b.rgb = linear(b.rgb);
+        c.rgb = linear(c.rgb);
+        d.rgb = linear(d.rgb);
+    }
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+float heightTexel(uvec4 map, int x, int y)
+{
+    vec4 c = texel(map, x, y);
+    return (c.r * 255.0 * 256.0 + c.g * 255.0) * (1.0 / 65535.0);
+}
+
+float fetchHeight(uvec4 map, vec2 uv, bool topDown)
+{
+    float px = uv.x * float(map.y) - 0.5, py = (topDown ? uv.y : 1.0 - uv.y) * float(map.z) - 0.5;
+    int x = int(floor(px)), y = int(floor(py));
+    float fx = px - float(x), fy = py - float(y);
+    return mix(mix(heightTexel(map, x, y), heightTexel(map, x + 1, y), fx), mix(heightTexel(map, x, y + 1), heightTexel(map, x + 1, y + 1), fx), fy);
+}
+
+struct Surface
+{
+    vec3 albedo;
+    vec3 emit;
+    vec3 normal;
+    float alpha;
+    uint flags;
+};
+
+vec2 uvOf(Tri t, vec2 b)
+{
+    return t.ta.xy * (1.0 - b.x - b.y) + t.ta.zw * b.x + t.tb * b.y;
+}
+
+vec3 corner(uint packed)
+{
+    vec2 e = unpackSnorm2x16(packed);
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0)
+        n.xy = (1.0 - abs(n.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(n.xy, vec2(0.0)));
+    return normalize(n);
+}
+
+vec3 smoothNormal(Tri t, vec2 b)
+{
+    return normalize(corner(t.n0) * (1.0 - b.x - b.y) + corner(t.n1) * b.x + corner(t.n2) * b.y);
+}
+
+vec3 lifted(Tri t, vec2 b, vec3 geo)
+{
+    vec3 at = t.v0 + t.e1 * b.x + t.e2 * b.y;
+    vec3 n0 = corner(t.n0), n1 = corner(t.n1), n2 = corner(t.n2);
+    at -= n0 * (min(0.0, dot(at - t.v0, n0)) * (1.0 - b.x - b.y)) + n1 * (min(0.0, dot(at - t.v0 - t.e1, n1)) * b.x) +
+          n2 * (min(0.0, dot(at - t.v0 - t.e2, n2)) * b.y);
+    return at + geo * 2e-4;
+}
+
+Surface surfaceOf(uint index, vec2 b)
+{
+    Tri t = tris[index];
+    Material m = materials[t.material];
+    vec2 uv = uvOf(t, b);
+    bool top = (m.color.w & kTopDown) != 0u;
+    vec4 color = fetch(m.color, uv, true, top);
+    Surface s;
+    s.flags = m.color.w;
+    s.albedo = color.rgb * linear(unpackUnorm4x8(m.emit.w).rgb);
+    s.alpha = (s.flags & kAlpha) != 0u ? color.a : 1.0;
+    s.emit = m.emit.y != 0u ? fetch(m.emit, uv, true, top).rgb : vec3(0.0);
+    vec3 n = smoothNormal(t, b);
+    s.normal = n;
+    if ((s.flags & kBump) != 0u)
+    {
+        vec2 d1 = t.ta.zw - t.ta.xy, d2 = t.tb - t.ta.xy;
+        float det = d1.x * d2.y - d2.x * d1.y;
+        if (abs(det) > 1e-12)
+        {
+            vec3 du = (t.e1 * d2.y - t.e2 * d1.y) / det;
+            vec3 dv = (t.e2 * d1.x - t.e1 * d2.x) / det;
+            vec2 step = 1.0 / vec2(m.height.yz);
+            float depth = uintBitsToFloat(m.height.w);
+            float hu = (fetchHeight(m.height, uv + vec2(step.x, 0), top) - fetchHeight(m.height, uv - vec2(step.x, 0), top)) / (2.0 * step.x);
+            float hv = (fetchHeight(m.height, uv + vec2(0, step.y), top) - fetchHeight(m.height, uv - vec2(0, step.y), top)) / (2.0 * step.y);
+            vec3 r1 = cross(dv, n), r2 = cross(n, du);
+            float area = dot(du, r1);
+            if (abs(area) > 1e-12)
+                s.normal = normalize(n - (r1 * hu + r2 * hv) * (depth / area));
+        }
+    }
+    return s;
+}
+
+Surface hitSurface(uint index, vec2 b)
+{
+    Tri t = tris[index];
+    Material m = materials[t.material];
+    vec2 uv = uvOf(t, b);
+    bool top = (m.color.w & kTopDown) != 0u;
+    vec4 color = nearest(m.color, uv, top);
+    Surface s;
+    s.flags = m.color.w;
+    s.albedo = linearFast(color.rgb) * linearFast(unpackUnorm4x8(m.emit.w).rgb);
+    s.alpha = (s.flags & kAlpha) != 0u ? color.a : 1.0;
+    s.emit = (s.flags & kGlass) != 0u ? linearFast(nearest(m.emit, uv, top).rgb) : vec3(0.0);
+    s.normal = normalize(cross(t.e1, t.e2));
+    return s;
+}
+
+bool boxHit(Node node, vec3 o, vec3 inv, float far, out float near)
+{
+    vec3 a = (node.lo.xyz - o) * inv, b = (node.hi.xyz - o) * inv;
+    vec3 lo = min(a, b), hi = max(a, b);
+    near = max(max(lo.x, lo.y), max(lo.z, 0.0));
+    return near <= min(min(hi.x, hi.y), min(hi.z, far));
+}
+
+bool triHit(Tri t, vec3 o, vec3 d, float far, out float dist, out vec2 bary)
+{
+    vec3 p = cross(d, t.e2);
+    float det = dot(t.e1, p);
+    if (abs(det) < 1e-12)
+        return false;
+    float inv = 1.0 / det;
+    vec3 s = o - t.v0;
+    bary.x = dot(s, p) * inv;
+    if (bary.x < -1e-5 || bary.x > 1.00001)
+        return false;
+    vec3 q = cross(s, t.e1);
+    bary.y = dot(d, q) * inv;
+    if (bary.y < -1e-5 || bary.x + bary.y > 1.00001)
+        return false;
+    dist = dot(t.e2, q) * inv;
+    return dist > 1e-5 && dist < far;
+}
+
+vec3 safeInverse(vec3 d)
+{
+    return 1.0 / mix(d, vec3(1e-9), lessThan(abs(d), vec3(1e-9)));
+}
+
+vec3 transmittance(vec3 o, vec3 d, float far)
+{
+    vec3 inv = safeInverse(d), pass = vec3(1.0);
+    uint stack[48];
+    int top = 0;
+    stack[top++] = 0u;
+    while (top > 0)
+    {
+        Node node = nodes[stack[--top]];
+        float near;
+        if (!boxHit(node, o, inv, far, near))
+            continue;
+        uint n = floatBitsToUint(node.hi.w), from = floatBitsToUint(node.lo.w);
+        if ((n & kInner) != 0u)
+        {
+            stack[top++] = from;
+            stack[top++] = n & ~kInner;
+            continue;
+        }
+        for (uint i = from; i < from + n; ++i)
+        {
+            float dist;
+            vec2 b;
+            Tri t = tris[i];
+            if (!triHit(t, o, d, far, dist, b))
+                continue;
+            Material m = materials[t.material];
+            uint flags = m.color.w;
+            if ((flags & kSource) != 0u)
+                continue;
+            if ((flags & (kAlpha | kGlass)) == 0u)
+                return vec3(0.0);
+            vec2 uv = uvOf(t, b);
+            if ((flags & kAlpha) != 0u)
+                pass *= 1.0 - fetch(m.color, uv, false, (flags & kTopDown) != 0u).a;
+            else
+                pass *= fetch(m.emit, uv, true, (flags & kTopDown) != 0u).rgb;
+            if (max(pass.r, max(pass.g, pass.b)) < 0.002)
+                return vec3(0.0);
+        }
+    }
+    return pass;
+}
+
+bool closest(vec3 o, vec3 d, float far, out uint hit, out float dist, out vec2 bary)
+{
+    vec3 inv = safeInverse(d);
+    uint stack[48];
+    int top = 0;
+    stack[top++] = 0u;
+    bool found = false;
+    dist = far;
+    while (top > 0)
+    {
+        Node node = nodes[stack[--top]];
+        float near;
+        if (!boxHit(node, o, inv, dist, near))
+            continue;
+        uint n = floatBitsToUint(node.hi.w), from = floatBitsToUint(node.lo.w);
+        if ((n & kInner) != 0u)
+        {
+            uint other = n & ~kInner;
+            float a, b;
+            bool ha = boxHit(nodes[from], o, inv, dist, a), hb = boxHit(nodes[other], o, inv, dist, b);
+            if (ha && hb)
+            {
+                stack[top++] = a < b ? other : from;
+                stack[top++] = a < b ? from : other;
+            }
+            else if (ha)
+                stack[top++] = from;
+            else if (hb)
+                stack[top++] = other;
+            continue;
+        }
+        for (uint i = from; i < from + n; ++i)
+        {
+            float t;
+            vec2 b;
+            if (triHit(tris[i], o, d, dist, t, b))
+            {
+                dist = t;
+                hit = i;
+                bary = b;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+void basis(vec3 n, out vec3 t, out vec3 b)
+{
+    t = normalize(cross(abs(n.z) < 0.9 ? vec3(0, 0, 1) : vec3(1, 0, 0), n));
+    b = cross(n, t);
+}
+
+vec3 cosineDirection(vec3 n, vec2 xi)
+{
+    vec3 t, b;
+    basis(n, t, b);
+    float r = sqrt(xi.x), a = 2.0 * kPi * xi.y;
+    return t * (r * cos(a)) + b * (r * sin(a)) + n * sqrt(max(0.0, 1.0 - xi.x));
+}
+
+float cone(vec3 a, vec3 b, vec3 c)
+{
+    return 2.0 * abs(atan(dot(a, cross(b, c)), 1.0 + dot(a, b) + dot(b, c) + dot(c, a)));
+}
+
+vec3 aside(vec3 v, vec3 axis)
+{
+    v -= axis * dot(v, axis);
+    return v * inversesqrt(max(dot(v, v), 1e-20));
+}
+
+vec3 inCone(vec3 a, vec3 b, vec3 c, float solid, vec2 xi)
+{
+    float cosC = dot(a, b), alpha = acos(clamp(dot(aside(b, a), aside(c, a)), -1.0, 1.0));
+    float part = xi.x * solid - alpha, s = sin(part), t = cos(part), sinA = sin(alpha), cosA = cos(alpha);
+    float u = t - cosA, v = s + sinA * cosC, low = (v * s + u * t) * sinA;
+    float q = abs(low) < 1e-12 ? 1.0 : clamp(((v * t - u * s) * cosA - v) / low, -1.0, 1.0);
+    vec3 edge = a * q + aside(c, a) * sqrt(max(0.0, 1.0 - q * q));
+    float z = 1.0 - xi.y * (1.0 - dot(edge, b));
+    return b * z + aside(edge, b) * sqrt(max(0.0, 1.0 - z * z));
+}
+
+bool towardTriangle(vec3 at, vec3 v0, vec3 e1, vec3 e2, vec2 xi, out vec3 dir, out float far, out float solid)
+{
+    vec3 flat_ = cross(e1, e2), a = normalize(v0 - at), b = normalize(v0 + e1 - at), c = normalize(v0 + e2 - at);
+    solid = cone(a, b, c);
+    if (solid > 0.01)
+    {
+        dir = inCone(a, b, c, solid, xi);
+        float slope = dot(dir, flat_);
+        if (abs(slope) < 1e-9)
+            return false;
+        far = dot(v0 - at, flat_) / slope;
+        return far > 1e-3;
+    }
+    float q = sqrt(xi.x);
+    vec3 to = v0 + e1 * (q * (1.0 - xi.y)) + e2 * (q * xi.y) - at;
+    float r2 = max(dot(to, to), 1e-6);
+    far = sqrt(r2);
+    dir = to / far;
+    solid = 0.5 * abs(dot(flat_, dir)) / r2;
+    return true;
+}
+
+float falloff(float r2, float range, float size)
+{
+    if (range > 0.0)
+    {
+        float k = clamp(1.0 - r2 / (range * range), 0.0, 1.0);
+        return kPi * k * k * (3.0 - 2.0 * k);
+    }
+    return 1.0 / (4.0 * kPi * max(r2, size * size));
+}
+
+vec3 lampSample(uint index, vec3 at, vec3 n, vec3 geo, uint dimension, out vec3 dir)
+{
+    Lamp l = lamps[index];
+    uint kind = uint(l.pos.w);
+    dir = vec3(0.0, 1.0, 0.0);
+    float far, weight;
+    vec2 xi = draw(dimension);
+    if (kind == kSun)
+    {
+        vec3 t, b;
+        basis(l.dir.xyz, t, b);
+        float up = 1.0 - xi.x * (1.0 - cos(l.power.w)), side = sqrt(max(0.0, 1.0 - up * up)), a = 2.0 * kPi * xi.y;
+        dir = l.dir.xyz * up + (t * cos(a) + b * sin(a)) * side;
+        far = kFar;
+        weight = 1.0;
+    }
+    else if (kind == kFace)
+    {
+        if (!towardTriangle(at, l.pos.xyz, l.u.xyz, l.v.xyz, xi, dir, far, weight))
+            return vec3(0.0);
+    }
+    else if (kind == kRect)
+    {
+        vec3 p = l.pos.xyz - l.u.xyz - l.v.xyz, u = l.u.xyz * 2.0, v = l.v.xyz * 2.0;
+        if (dot(l.dir.xyz, at - p) <= 0.0)
+            return vec3(0.0);
+        bool second = xi.x >= 0.5;
+        xi.x = second ? xi.x * 2.0 - 1.0 : xi.x * 2.0;
+        if (!towardTriangle(at, second ? p + u + v : p, second ? -u : u, second ? -v : v, xi, dir, far, weight))
+            return vec3(0.0);
+        float facing = dot(l.dir.xyz, -dir);
+        if (facing <= 0.0)
+            return vec3(0.0);
+        float half_ = l.dir.w, tanHalf = tan(half_), tanOff = sqrt(max(0.0, 1.0 - facing * facing)) / facing;
+        float spread = half_ < 1.5707 ? max(0.0, (tanHalf - tanOff) / (tanHalf - half_)) : 1.0;
+        weight *= 2.0 * spread / (kPi * length(cross(u, v)));
+    }
+    else
+    {
+        vec3 to = l.pos.xyz - at;
+        float r2 = max(dot(to, to), 1e-6);
+        vec3 axis = to * inversesqrt(r2), t, b;
+        basis(axis, t, b);
+        float r = sqrt(xi.x) * l.power.w, a = 2.0 * kPi * xi.y;
+        vec3 point = l.pos.xyz + (t * cos(a) + b * sin(a)) * r;
+        weight = falloff(r2, l.u.w, l.power.w);
+        if (kind == kSpot)
+        {
+            float inner = cos(l.dir.w * (1.0 - l.v.w)), outer = cos(l.dir.w);
+            weight *= smoothstep(outer, max(inner, outer + 1e-4), dot(-axis, l.dir.xyz));
+        }
+        to = point - at;
+        far = length(to);
+        dir = to / far;
+    }
+    float c = n == vec3(0.0) ? 1.0 : dot(n, dir);
+    if (c <= 0.0 || dot(geo, dir) < 0.0 || weight <= 0.0)
+        return vec3(0.0);
+    return l.power.rgb * (c * weight) * transmittance(at, dir, far - 1e-3);
+}
+
+vec3 lampLight(uint index, vec3 at, vec3 n, vec3 geo, uint dimension)
+{
+    vec3 dir;
+    return lampSample(index, at, n, geo, dimension, dir);
+}
+
+float lampGuess(uint index, vec3 at, vec3 n)
+{
+    Lamp l = lamps[index];
+    uint kind = uint(l.pos.w);
+    float power = dot(l.power.rgb, vec3(0.299, 0.587, 0.114));
+    if (kind == kSun)
+        return power * max(0.05, dot(n, l.dir.xyz));
+    vec3 to = l.pos.xyz - at;
+    if (kind == kFace)
+        to += (l.u.xyz + l.v.xyz) * 0.333;
+    float r2 = dot(to, to) + 0.1;
+    float c = max(0.1, dot(n, to) * inversesqrt(r2));
+    if (kind == kFace)
+        return power * l.power.w * c / r2;
+    if (kind == kRect)
+        return power * c / (4.0 * r2);
+    return power * c * (l.u.w > 0.0 ? falloff(r2 - 0.1, l.u.w, l.power.w) + 0.05 / r2 : 0.25 / r2);
+}
+
+uint chooseLamp(vec3 at, vec3 n, uint dimension, out float scale)
+{
+    float total = 0.0, chosen = 0.0, u = draw(dimension).x;
+    uint pick = 0u;
+    for (uint i = 0u; i < lampCount; ++i)
+    {
+        float w = lampGuess(i, at, n);
+        if (w <= 0.0)
+            continue;
+        total += w;
+        float p = w / total;
+        if (u < p)
+        {
+            pick = i;
+            chosen = w;
+            u /= p;
+        }
+        else
+            u = (u - p) / (1.0 - p);
+    }
+    scale = chosen > 0.0 ? total / chosen : 0.0;
+    return pick;
+}
+
+vec3 oneLamp(vec3 at, vec3 n, vec3 geo, uint dimension)
+{
+    float scale;
+    uint pick = chooseLamp(at, n, dimension, scale);
+    return scale > 0.0 ? lampLight(pick, at, n, geo, dimension + 1u) * scale : vec3(0.0);
+}
+
+vec3 allLamps(vec3 at, vec3 n, vec3 geo)
+{
+    if (lampCount > kAllLamps)
+        return oneLamp(at, n, geo, kLamps);
+    vec3 sum = vec3(0.0);
+    for (uint i = 0u; i < lampCount; ++i)
+        sum += lampLight(i, at, n, geo, kLamps + i);
+    return sum;
+}
+
+vec3 microfacet(vec3 n, vec3 v, vec3 l, float a, vec3 f0)
+{
+    vec3 h = normalize(v + l);
+    float nv = max(dot(n, v), 1e-3), nl = max(dot(n, l), 1e-3), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
+    float a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0;
+    float gv = 2.0 * nv / (nv + sqrt(a2 + (1.0 - a2) * nv * nv)), gl = 2.0 * nl / (nl + sqrt(a2 + (1.0 - a2) * nl * nl));
+    return (a2 / (kPi * d * d)) * gv * gl * (f0 + (1.0 - f0) * pow(max(1.0 - vh, 0.0), 5.0)) / (4.0 * nv * nl);
+}
+
+vec3 lampGloss(uint index, vec3 at, vec3 n, vec3 geo, vec3 v, float a, vec3 f0, uint dimension)
+{
+    vec3 dir;
+    vec3 light = lampSample(index, at, n, geo, dimension, dir);
+    return light * microfacet(n, v, dir, a, f0);
+}
+
+vec3 allLampsGloss(vec3 at, vec3 n, vec3 geo, vec3 v, float a, vec3 f0)
+{
+    if (lampCount > kAllLamps)
+    {
+        float scale;
+        uint pick = chooseLamp(at, n, kLamps + 2u, scale);
+        return scale > 0.0 ? lampGloss(pick, at, n, geo, v, a, f0, kLamps + 3u) * scale : vec3(0.0);
+    }
+    vec3 sum = vec3(0.0);
+    for (uint i = 0u; i < lampCount; ++i)
+        sum += lampGloss(i, at, n, geo, v, a, f0, kLamps + kAllLamps + i);
+    return sum;
+}
+
+bool sourceHit;
+vec3 sourceColor;
+float behind;
+
+bool travel(inout vec3 o, vec3 d, inout vec3 weight, inout vec3 seen, bool camera, out Surface s, out vec3 geo)
+{
+    sourceHit = false;
+    behind = kFar;
+    for (int pass = 0; pass < 24; ++pass)
+    {
+        uint hit;
+        float dist;
+        vec2 b;
+        if (!closest(o, d, kFar, hit, dist, b))
+            return false;
+        Tri t = tris[hit];
+        Material hm = materials[t.material];
+        if ((hm.color.w & kSource) != 0u)
+        {
+            if (camera)
+            {
+                sourceHit = true;
+                sourceColor = unpackUnorm4x8(hm.emit.w).rgb * uintBitsToFloat(hm.height.w);
+                return false;
+            }
+            o = o + d * (dist + 2e-4);
+            continue;
+        }
+        s = camera ? surfaceOf(hit, b) : hitSurface(hit, b);
+        geo = normalize(cross(t.e1, t.e2));
+        if (dot(geo, d) > 0.0)
+        {
+            if (pass == 0 && (s.flags & (kAlpha | kGlass)) == 0u)
+                behind = dist;
+            geo = -geo;
+            s.normal = -s.normal;
+        }
+        vec3 point = o + d * dist;
+        if (next() > s.alpha)
+        {
+            o = point + d * 2e-4;
+            continue;
+        }
+        if (camera)
+            seen += weight * s.emit * 0.9;
+        if ((s.flags & kGlass) != 0u)
+        {
+            float through = dot(s.emit, vec3(0.333)), diffuse = dot(s.albedo, vec3(0.333));
+            float p = through / max(through + diffuse, 1e-6);
+            if (next() < p)
+            {
+                weight *= s.emit / p;
+                o = point + d * 2e-4;
+                continue;
+            }
+            weight /= max(1.0 - p, 1e-6);
+        }
+        o = point + geo * 2e-4;
+        return true;
+    }
+    return false;
+}
+
+vec3 srgbEncode(vec3 c)
+{
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+vec3 display(vec3 albedo, vec3 light)
+{
+    float lum = dot(light, vec3(0.2126, 0.7152, 0.0722));
+    if (lum <= 1e-6)
+        return vec3(0.0);
+    return srgbEncode(albedo) * light * (exposure / (knee + lum));
+}
+
+vec3 clamped(vec3 c)
+{
+    float sum = c.r + c.g + c.b;
+    return limit > 0.0 && sum > limit ? c * (limit / sum) : c;
+}
+
+vec3 sky(vec3 d)
+{
+    float t = min(1.0, abs(d.y) * 1.6);
+    vec3 c = mix(skyHorizon.rgb, d.y >= 0.0 ? skyTop.rgb : skyGround.rgb, t * t * (3.0 - 2.0 * t));
+    return c * skyTop.w;
+}
+
+vec3 bounced(vec3 at, vec3 n, vec3 geo, out float back)
+{
+    vec3 weight = vec3(1.0), sum = vec3(0.0), unused = vec3(0.0);
+    back = kFar;
+    for (uint depth = 0u; depth <= bounces; ++depth)
+    {
+        uint at_ = kPath + depth * 3u;
+        vec3 d = cosineDirection(n, depth < 4u ? draw(at_) : vec2(next(), next()));
+        if (dot(d, geo) <= 0.0)
+            break;
+        Surface s;
+        bool hit = travel(at, d, weight, unused, false, s, geo);
+        if (depth == 0u)
+            back = behind;
+        if (!hit)
+        {
+            sum += clamped(weight * sky(d));
+            break;
+        }
+        if (depth == bounces)
+            break;
+        n = s.normal;
+        weight *= s.albedo;
+        sum += clamped(weight * oneLamp(at, n, geo, at_ + 1u) / kPi);
+        if (depth >= 2u)
+        {
+            float survive = clamp(max(weight.r, max(weight.g, weight.b)) * 2.0, 0.1, 1.0);
+            if (next() > survive)
+                break;
+            weight /= survive;
+        }
+    }
+    return sum;
+}
+
+vec3 bounced(vec3 at, vec3 n, vec3 geo)
+{
+    float back;
+    return bounced(at, n, geo, back);
+}
+
+float openSky(vec3 at, vec3 n, vec3 geo)
+{
+    float open = 0.0;
+    for (int k = 0; k < 6; ++k)
+    {
+        vec3 d = cosineDirection(n, vec2(next(), next()));
+        uint hit;
+        float dist;
+        vec2 b;
+        if (dot(d, geo) > 0.0 && !closest(at, d, kFar, hit, dist, b))
+            open += 1.0 / 6.0;
+    }
+    return open;
+}
+
+float ambientFill(vec3 at, vec3 n, vec3 geo)
+{
+    return max(n.y * ambient.x + ambient.y, 0.0) * ambient.z * (1.0 - openSky(at, n, geo));
+}
+
+vec3 incoming(vec3 from, vec3 d)
+{
+    vec3 weight = vec3(1.0), seen = vec3(0.0), geo, at = from;
+    Surface surface;
+    if (travel(at, d, weight, seen, true, surface, geo))
+    {
+        vec3 light = allLamps(at, surface.normal, geo) / kPi + bounced(at, surface.normal, geo);
+        return seen + weight * surface.albedo * light;
+    }
+    return seen + weight * sky(d);
+}
+
+vec3 environmentGloss(vec3 at, vec3 n, vec3 geo, vec3 v, float a, vec3 f0)
+{
+    vec3 t, b;
+    basis(n, t, b);
+    vec2 xi = draw(kEye);
+    float phi = 2.0 * kPi * xi.x, u = xi.y;
+    float cosT = sqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u)), sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    vec3 h = t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + n * cosT;
+    vec3 l = 2.0 * dot(v, h) * h - v;
+    float nl = dot(n, l);
+    if (cosT < 1e-3 || nl <= 1e-3 || dot(geo, l) <= 0.0)
+        return vec3(0.0);
+    float nv = max(dot(n, v), 1e-3), vh = max(dot(v, h), 0.0), a2 = a * a;
+    float gv = 2.0 * nv / (nv + sqrt(a2 + (1.0 - a2) * nv * nv)), gl = 2.0 * nl / (nl + sqrt(a2 + (1.0 - a2) * nl * nl));
+    vec3 fresnel = f0 + (1.0 - f0) * pow(max(1.0 - vh, 0.0), 5.0);
+    return clamped(incoming(at, l) * fresnel * (gv * gl * vh / (nv * cosT)));
+}
+
+void surfaces(uint i, vec4 base, vec4 step_)
+{
+    uint index = floatBitsToUint(base.z);
+    Tri t = tris[index];
+    vec3 geo = normalize(cross(t.e1, t.e2));
+    for (uint s = 0u; s < samples; ++s)
+    {
+        sampleIndex = sampleAt + s;
+        vec2 jitter = draw(kJitter) - 0.5;
+        vec2 b = max(base.xy + step_.xy * jitter.x + step_.zw * jitter.y, vec2(0.0));
+        b /= max(b.x + b.y, 1.0);
+        Surface surface = surfaceOf(index, b);
+        if (mode == kSurface)
+        {
+            result[i * 3u] += vec4(surface.albedo, surface.alpha);
+            result[i * 3u + 1u] += vec4(surface.emit, 1.0);
+            result[i * 3u + 2u] += vec4(surface.normal, 1.0);
+            continue;
+        }
+        vec3 at = lifted(t, b, geo), v;
+        float back = kFar;
+        if (mode == kDirect)
+            v = allLamps(at, surface.normal, geo) / kPi;
+        else
+            v = bounced(at, surface.normal, geo, back);
+        float l = dot(v, vec3(0.2126, 0.7152, 0.0722));
+        result[i * 2u] += vec4(v, 1.0);
+        result[i * 2u + 1u] += vec4(l * l, back < base.w ? 1.0 : 0.0, 0.0, 0.0);
+    }
+}
+
+void blockedRay(uint i)
+{
+    vec3 from = items[i * 2u].xyz, to = items[i * 2u + 1u].xyz - from;
+    float far = length(to);
+    result[i] = vec4(all(equal(transmittance(from, to / far, far), vec3(0.0))) ? 1.0 : 0.0);
+}
+
+void shadeRay(uint i)
+{
+    vec4 from = items[i * 2u];
+    vec3 d0 = items[i * 2u + 1u].xyz, t, b;
+    basis(d0, t, b);
+    for (uint s = 0u; s < samples; ++s)
+    {
+        sampleIndex = sampleAt + s;
+        vec2 jitter = draw(kJitter) - 0.5;
+        vec3 d = normalize(d0 + (t * jitter.x + b * jitter.y) * from.w);
+        vec3 weight = vec3(1.0), seen = vec3(0.0), geo, at = from.xyz, color;
+        Surface surface;
+        if (travel(at, d, weight, seen, true, surface, geo))
+        {
+            vec3 light = allLamps(at, surface.normal, geo) / kPi + bounced(at, surface.normal, geo) + ambientFill(at, surface.normal, geo);
+            color = display(surface.albedo * weight, light) + min(seen, vec3(1.0));
+        }
+        else
+            color = sourceHit ? min(sourceColor, vec3(1.0)) : clamp(sky(d) / max(skyTop.w, 1e-4), 0.0, 1.0);
+        result[i] += vec4(color, 1.0);
+    }
+}
+
+void viewRay(uint i)
+{
+    vec3 o = items[i * 2u].xyz, d = items[i * 2u + 1u].xyz;
+    float near = kFar, dist;
+    uint hit;
+    vec2 b;
+    if (closest(o, d, kFar, hit, dist, b))
+        near = dist;
+    vec3 bulbs = vec3(0.0);
+    for (uint k = 0u; k < lampCount; ++k)
+    {
+        Lamp l = lamps[k];
+        if (uint(l.pos.w) != kPoint || l.u.w > 0.0)
+            continue;
+        vec3 to = l.pos.xyz - o;
+        float along = dot(to, d), off2 = dot(to, to) - along * along, r2 = l.power.w * l.power.w;
+        if (along > 0.0 && along < near && off2 < r2)
+            bulbs += l.power.rgb / (4.0 * kPi * kPi * r2);
+    }
+    for (uint s = 0u; s < samples; ++s)
+    {
+        sampleIndex = sampleAt + s;
+        result[i] += vec4(bulbs + incoming(o, d), 1.0);
+    }
+}
+
+void glossyTexel(uint i, vec4 base)
+{
+    uint index = floatBitsToUint(base.z);
+    Tri t = tris[index];
+    Material m = materials[t.material];
+    float metal = m.surface.x, a = max(m.surface.y * m.surface.y, 0.002);
+    Surface surface = surfaceOf(index, base.xy);
+    vec3 geo = normalize(cross(t.e1, t.e2)), n = surface.normal, at = lifted(t, base.xy, geo), v = normalize(eye.xyz - at);
+    vec3 f0 = mix(vec3(0.04), surface.albedo, metal), kd = surface.albedo * (1.0 - metal);
+    for (uint s = 0u; s < samples; ++s)
+    {
+        sampleIndex = sampleAt + s;
+        vec3 color = surface.emit;
+        if (metal < 1.0)
+            color += kd * (allLamps(at, n, geo) / kPi + bounced(at, n, geo));
+        color += allLampsGloss(at, n, geo, v, a, f0) + environmentGloss(at, n, geo, v, a, f0);
+        result[i] += vec4(color, 1.0);
+    }
+}
+
+void probe(uint i)
+{
+    vec4 base = items[i * 2u];
+    for (uint s = 0u; s < samples; ++s)
+    {
+        sampleIndex = sampleAt + s;
+        vec2 xi = draw(kEye);
+        float y = 1.0 - 2.0 * xi.x, flat_ = sqrt(max(0.0, 1.0 - y * y));
+        vec3 d = vec3(flat_ * cos(2.0 * kPi * xi.y), y, flat_ * sin(2.0 * kPi * xi.y));
+        vec3 weight = vec3(1.0), unused = vec3(0.0), geo, at = base.xyz, sum = vec3(0.0), toward = vec3(0.0);
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        float sun = 0.0, open = 0.0;
+        Surface surface;
+        bool hit = travel(at, d, weight, unused, false, surface, geo);
+        bool inside = behind < base.w;
+        if (hit)
+        {
+            vec3 light = weight * surface.albedo * (oneLamp(at, surface.normal, geo, kPath + 30u) / kPi + bounced(at, surface.normal, geo));
+            sum = clamped(light);
+            toward = d * dot(sum, luma);
+        }
+        else
+            open = max(d.y, 0.0);
+        for (uint k = 0u; k < lampCount; ++k)
+        {
+            vec3 dir, light = lampSample(k, base.xyz, vec3(0.0), vec3(0.0), kLamps + k, dir);
+            if (uint(lamps[k].pos.w) == kSun)
+            {
+                if (sun == 0.0)
+                    sun = dot(light, luma) / max(dot(lamps[k].power.rgb, luma), 1e-6);
+                continue;
+            }
+            light *= 0.25 / kPi;
+            sum += light;
+            toward += dir * dot(light, luma);
+        }
+        result[i * 3u] += vec4(sum, 1.0);
+        result[i * 3u + 1u] += vec4(toward, sun);
+        result[i * 3u + 2u] += vec4(open, max(d.y, 0.0), inside ? 1.0 : 0.0, 0.0);
+    }
+}
+
+void main()
+{
+    uint i = first + gl_GlobalInvocationID.x;
+    if (i >= count)
+        return;
+    rng = mixed(i ^ mixed(seed + sampleAt * 0x9E3779B9u));
+    texelSeed = mixed(i * 0x2545F491u + seed);
+    if (mode <= kIndirect)
+        surfaces(i, items[i * 2u], items[i * 2u + 1u]);
+    else if (mode == kBlocked)
+        blockedRay(i);
+    else if (mode == kView)
+        viewRay(i);
+    else if (mode == kShade)
+        shadeRay(i);
+    else if (mode == kGlossy)
+        glossyTexel(i, items[i * 2u]);
+    else
+        probe(i);
+}

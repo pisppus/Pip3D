@@ -1,72 +1,53 @@
 #pragma once
 
 #include "Geometry/Mesh.hpp"
+#include "Geometry/Primitives/Shared.hpp"
+#include "Geometry/Quant.hpp"
+#include "Math/FastMath.hpp"
 
 namespace pip3D
 {
     class Sphere : public Mesh
     {
     private:
-        struct SimpleEdge
-        {
-            uint16_t v0, v1;
-        };
-
-        struct EdgeSplitCache
-        {
-            SimpleEdge *edges;
-            uint16_t *midpoints;
-            uint16_t count;
-
-            PIP3D_FORCE_INLINE uint16_t getOrCreate(uint16_t v0, uint16_t v1,
-                                                    Vertex *verts, uint16_t &vCount)
-            {
-                if (v0 > v1)
-                {
-                    const uint16_t tmp = v0;
-                    v0 = v1;
-                    v1 = tmp;
-                }
-
-                for (uint16_t i = 0; i < count; ++i)
-                    if (edges[i].v0 == v0 && edges[i].v1 == v1)
-                        return midpoints[i];
-
-                const float x = static_cast<float>(verts[v0].px + verts[v1].px);
-                const float y = static_cast<float>(verts[v0].py + verts[v1].py);
-                const float z = static_cast<float>(verts[v0].pz + verts[v1].pz);
-                const float lenSq = x * x + y * y + z * z;
-                const float invLenScaled = 32767.0f * FastMath::fastInvSqrt(lenSq);
-
-                const uint16_t newIdx = vCount++;
-                const int16_t px = static_cast<int16_t>(x * invLenScaled);
-                const int16_t py = static_cast<int16_t>(y * invLenScaled);
-                const int16_t pz = static_cast<int16_t>(z * invLenScaled);
-
-                verts[newIdx].px = px;
-                verts[newIdx].py = py;
-                verts[newIdx].pz = pz;
-
-                constexpr float kInv32767 = 1.0f / 32767.0f;
-                verts[newIdx].normal.set(static_cast<float>(px) * kInv32767,
-                                         static_cast<float>(py) * kInv32767,
-                                         static_cast<float>(pz) * kInv32767);
-
-                edges[count] = {v0, v1};
-                midpoints[count] = newIdx;
-                ++count;
-                return newIdx;
-            }
-        };
-
-        static constexpr uint16_t getIcosphereFaceCount(uint8_t subdivisions)
+        static constexpr uint16_t icoFaces(uint8_t subdivisions)
         {
             return 20u << (2 * subdivisions);
         }
 
-        static constexpr uint16_t getIcosphereVertexCount(uint8_t subdivisions)
+        static constexpr uint16_t icoVerts(uint8_t subdivisions)
         {
             return (10u << (2 * subdivisions)) + 2u;
+        }
+
+        static PIP3D_FORCE_INLINE float atan2Approx(float y, float x)
+        {
+            const float ax = absf(x);
+            const float ay = absf(y);
+            const float mx = (ax > ay) ? ax : ay;
+            const float mn = (ax > ay) ? ay : ax;
+            if (mx <= 0.0f)
+                return 0.0f;
+
+            float a = mn * fastReciprocal(mx);
+            const float s = a * a;
+            float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+
+            if (ay > ax)
+                r = 1.5707963267948966f - r;
+            if (x < 0.0f)
+                r = 3.1415926535897932f - r;
+            if (y < 0.0f)
+                r = -r;
+            return r;
+        }
+
+        static PIP3D_FORCE_INLINE float asinApprox(float y)
+        {
+            const float yy = clamp(y, -1.0f, 1.0f);
+            const float c = 1.0f - yy * yy;
+            const float z = c > 1e-12f ? c * fastInvSqrt(c) : 0.0f;
+            return atan2Approx(yy, z);
         }
 
         static PIP3D_FORCE_INLINE void computeUV(const Vertex &v, float &u, float &vv)
@@ -75,36 +56,63 @@ namespace pip3D
             const float x = static_cast<float>(v.px) * invMaxVal;
             const float y = static_cast<float>(v.py) * invMaxVal;
             const float z = static_cast<float>(v.pz) * invMaxVal;
-            u = 0.5f - atan2f(z, x) * (1.0f / kTwoPi);
-            vv = 0.5f - asinf(clamp(y, -1.0f, 1.0f)) * (1.0f / kPi);
+            u = 0.5f - atan2Approx(z, x) * (1.0f / kTwoPi);
+            vv = 0.5f - asinApprox(y) * (1.0f / kPi);
         }
 
     public:
-        Sphere(float radius = 1.0f, uint8_t segments = 8)
-            : Mesh(FromInterleavedTag{}, static_cast<const Vertex *>(nullptr), 0,
-                   static_cast<const Face16 *>(nullptr), 0, false, true, true)
+        Sphere(float radius = 1.0f, uint8_t quality = 8)
+            : Mesh(true, true)
         {
+            bindDeleter<Sphere>();
             autoScale(radius * 2.0f);
 
-            const uint8_t subdivisions = segments <= 8 ? 1 : (segments <= 16 ? 2 : 3);
-            const uint16_t vertCap = getIcosphereVertexCount(subdivisions) + 64;
+            const uint8_t subdivisions = quality <= 8 ? 1 : (quality <= 16 ? 2 : 3);
+            const uint16_t vertCap = icoVerts(subdivisions) + 64;
 
-            Vertex *verts = static_cast<Vertex *>(MemUtils::allocData(vertCap * sizeof(Vertex), 16));
-            Face16 *faces = static_cast<Face16 *>(MemUtils::allocData(getIcosphereFaceCount(subdivisions) * sizeof(Face16), 4));
-            if (unlikely(!verts || !faces))
+            detail::MeshTemp temp(vertCap, icoFaces(subdivisions));
+            if (unlikely(!temp.ok()))
             {
-                MemUtils::freeData(verts);
-                MemUtils::freeData(faces);
-                LOGE(::pip3D::Debug::LOG_MODULE_RESOURCES, "Sphere: alloc failed");
+                LOGE(::pip3D::LOG_MODULE_RESOURCES, "Sphere: alloc failed");
                 return;
             }
+            Vertex *verts = temp.verts;
+            Face16 *faces = temp.faces;
+
+            const uint16_t tableSlots = static_cast<uint16_t>(64u << (2 * (subdivisions - 1)));
+            const uint32_t stageFaces = icoFaces(subdivisions - 1);
+            const size_t keysBytes = static_cast<size_t>(tableSlots) * sizeof(uint32_t);
+            const size_t valsBytes = static_cast<size_t>(tableSlots) * sizeof(uint16_t);
+            const size_t stageBytes = static_cast<size_t>(stageFaces) * sizeof(Face16);
+            uint32_t *edgeKeys = nullptr;
+            uint16_t *edgeVals = nullptr;
+            Face16 *stagedFaces = nullptr;
+            uint8_t *scratch = static_cast<uint8_t *>(memAlloc(keysBytes + valsBytes + stageBytes, 4));
+            if (unlikely(!scratch))
+            {
+                LOGE(::pip3D::LOG_MODULE_RESOURCES, "Sphere: scratch alloc failed");
+                return;
+            }
+            edgeKeys = reinterpret_cast<uint32_t *>(scratch);
+            edgeVals = reinterpret_cast<uint16_t *>(scratch + keysBytes);
+            stagedFaces = reinterpret_cast<Face16 *>(scratch + keysBytes + valsBytes);
+
             constexpr float A = 0.525731112119f * 32767.0f;
             constexpr float B = 0.850650808352f * 32767.0f;
 
             const Vector3 baseVerts[12] = {
-                {-A,  B, 0}, { A,  B, 0}, {-A, -B, 0}, { A, -B, 0},
-                { 0, -A,  B}, { 0,  A,  B}, { 0, -A, -B}, { 0,  A, -B},
-                { B, 0, -A}, { B, 0,  A}, {-B, 0, -A}, {-B, 0,  A}
+                {-A, B, 0},
+                {A, B, 0},
+                {-A, -B, 0},
+                {A, -B, 0},
+                {0, -A, B},
+                {0, A, B},
+                {0, -A, -B},
+                {0, A, -B},
+                {B, 0, -A},
+                {B, 0, A},
+                {-B, 0, -A},
+                {-B, 0, A},
             };
 
             uint16_t vCount = 0;
@@ -114,55 +122,119 @@ namespace pip3D
                 v.px = static_cast<int16_t>(baseVerts[i].x);
                 v.py = static_cast<int16_t>(baseVerts[i].y);
                 v.pz = static_cast<int16_t>(baseVerts[i].z);
-                v.normal.set(baseVerts[i].x, baseVerts[i].y, baseVerts[i].z);
+                v.normal = PackedNormal(baseVerts[i].x, baseVerts[i].y, baseVerts[i].z);
             }
 
             static constexpr Face16 baseFaces[20] = {
-                {0, 11, 5},  {0, 5, 1},   {0, 1, 7},    {0, 7, 10},  {0, 10, 11},
-                {1, 5, 9},   {5, 11, 4},  {11, 10, 2},  {10, 7, 6},  {7, 1, 8},
-                {3, 9, 4},   {3, 4, 2},   {3, 2, 6},    {3, 6, 8},   {3, 8, 9},
-                {4, 9, 5},   {2, 4, 11},  {6, 2, 10},   {8, 6, 7},   {9, 8, 1}
+                {0, 11, 5},
+                {0, 5, 1},
+                {0, 1, 7},
+                {0, 7, 10},
+                {0, 10, 11},
+                {1, 5, 9},
+                {5, 11, 4},
+                {11, 10, 2},
+                {10, 7, 6},
+                {7, 1, 8},
+                {3, 9, 4},
+                {3, 4, 2},
+                {3, 2, 6},
+                {3, 6, 8},
+                {3, 8, 9},
+                {4, 9, 5},
+                {2, 4, 11},
+                {6, 2, 10},
+                {8, 6, 7},
+                {9, 8, 1},
             };
 
             uint16_t fCount = 20;
             memcpy(faces, baseFaces, 20 * sizeof(Face16));
 
+            constexpr float kInv32767 = 1.0f / 32767.0f;
+            constexpr uint32_t kEmptyKey = 0xFFFFFFFFu;
+
             for (uint8_t s = 1; s <= subdivisions; ++s)
             {
                 const uint16_t oldFCount = fCount;
+                memcpy(stagedFaces, faces, static_cast<size_t>(oldFCount) * sizeof(Face16));
 
-                Face16 *tempFaces = static_cast<Face16 *>(alloca(oldFCount * sizeof(Face16)));
-                memcpy(tempFaces, faces, oldFCount * sizeof(Face16));
-
-                const uint16_t maxEdges = 30u << (2 * (s - 1));
-                SimpleEdge *edges = static_cast<SimpleEdge *>(alloca(maxEdges * sizeof(SimpleEdge)));
-                uint16_t *midpoints = static_cast<uint16_t *>(alloca(maxEdges * sizeof(uint16_t)));
-
-                EdgeSplitCache splitCache{edges, midpoints, 0};
+                memset(edgeKeys, 0xFF, keysBytes);
+                const uint16_t mask = tableSlots - 1;
 
                 fCount = 0;
                 for (uint16_t i = 0; i < oldFCount; ++i)
                 {
-                    const uint16_t v0 = tempFaces[i].v0;
-                    const uint16_t v1 = tempFaces[i].v1;
-                    const uint16_t v2 = tempFaces[i].v2;
+                    const uint16_t corner[3] = {stagedFaces[i].v0, stagedFaces[i].v1, stagedFaces[i].v2};
+                    uint16_t mid[3];
 
-                    const uint16_t a = splitCache.getOrCreate(v0, v1, verts, vCount);
-                    const uint16_t b = splitCache.getOrCreate(v1, v2, verts, vCount);
-                    const uint16_t c = splitCache.getOrCreate(v2, v0, verts, vCount);
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        uint16_t v0 = corner[k];
+                        uint16_t v1 = corner[(k + 1) % 3];
+                        if (v0 > v1)
+                        {
+                            const uint16_t tmp = v0;
+                            v0 = v1;
+                            v1 = tmp;
+                        }
 
-                    faces[fCount++] = Face16(v0, a, c);
-                    faces[fCount++] = Face16(v1, b, a);
-                    faces[fCount++] = Face16(v2, c, b);
-                    faces[fCount++] = Face16(a, b, c);
+                        const uint32_t key = (static_cast<uint32_t>(v0) << 16) | v1;
+                        uint16_t slot = static_cast<uint16_t>(
+                            (key * 0x9E3779B1u >> 16) & mask);
+
+                        uint16_t newIdx = 0xFFFF;
+                        while (edgeKeys[slot] != kEmptyKey)
+                        {
+                            if (edgeKeys[slot] == key)
+                            {
+                                newIdx = edgeVals[slot];
+                                break;
+                            }
+                            slot = (slot + 1) & mask;
+                        }
+
+                        if (newIdx == 0xFFFF)
+                        {
+                            const float x = static_cast<float>(verts[v0].px + verts[v1].px);
+                            const float y = static_cast<float>(verts[v0].py + verts[v1].py);
+                            const float z = static_cast<float>(verts[v0].pz + verts[v1].pz);
+                            const float lenSq = x * x + y * y + z * z;
+                            const float invLenScaled = 32767.0f * fastInvSqrt(lenSq);
+
+                            newIdx = vCount++;
+                            const int16_t px = static_cast<int16_t>(x * invLenScaled);
+                            const int16_t py = static_cast<int16_t>(y * invLenScaled);
+                            const int16_t pz = static_cast<int16_t>(z * invLenScaled);
+
+                            verts[newIdx].px = px;
+                            verts[newIdx].py = py;
+                            verts[newIdx].pz = pz;
+                            verts[newIdx].normal = PackedNormal(static_cast<float>(px) * kInv32767,
+                                                                static_cast<float>(py) * kInv32767,
+                                                                static_cast<float>(pz) * kInv32767);
+
+                            edgeKeys[slot] = key;
+                            edgeVals[slot] = newIdx;
+                        }
+
+                        mid[k] = newIdx;
+                    }
+
+                    faces[fCount++] = Face16(corner[0], mid[0], mid[2]);
+                    faces[fCount++] = Face16(corner[1], mid[1], mid[0]);
+                    faces[fCount++] = Face16(corner[2], mid[2], mid[1]);
+                    faces[fCount++] = Face16(mid[0], mid[1], mid[2]);
                 }
             }
+
+            memFree(scratch);
 
             for (uint16_t i = 0; i < vCount; ++i)
                 computeUV(verts[i], verts[i].tu, verts[i].tv);
 
             const uint16_t originalVCount = vCount;
-            uint16_t *seamMap = static_cast<uint16_t *>(MemUtils::allocData(vertCap * sizeof(uint16_t), 4));
+            uint16_t *seamMap = static_cast<uint16_t *>(memAlloc(vertCap * sizeof(uint16_t), 4));
             if (seamMap)
                 memset(seamMap, 0, vertCap * sizeof(uint16_t));
 
@@ -176,7 +248,7 @@ namespace pip3D
                 const float u1 = verts[f.v1].tu;
                 const float u2 = verts[f.v2].tu;
 
-                if (fabsf(u0 - u1) > 0.5f || fabsf(u1 - u2) > 0.5f || fabsf(u2 - u0) > 0.5f)
+                if (absf(u0 - u1) > 0.5f || absf(u1 - u2) > 0.5f || absf(u2 - u0) > 0.5f)
                 {
                     uint16_t *const idxPtrs[3] = {&f.v0, &f.v1, &f.v2};
                     for (int c = 0; c < 3; ++c)
@@ -247,13 +319,9 @@ namespace pip3D
                 }
             }
 
-            buildFromInterleaved(verts, vCount, faces, fCount, false, true, true);
-            MemUtils::freeData(verts);
-            MemUtils::freeData(faces);
-            MemUtils::freeData(seamMap);
+            memFree(seamMap);
+            build(verts, vCount, faces, fCount);
             finalizeBounds(Vector3(0.0f, 0.0f, 0.0f), radius);
-            bindDeleter<Sphere>();
         }
     };
-
 }

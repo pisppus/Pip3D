@@ -1,408 +1,560 @@
 #pragma once
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <new>
 
-#include <Platform.hpp>
 #include <Audio.hpp>
+#include <Platform.hpp>
 
-#include "Camera/Camera.hpp"
-#include "Math/Algebra.hpp"
-#include "Physics/Collision/Raycast.hpp"
-#include "Physics/World.hpp"
 #include "Audio/Reverb.hpp"
+#include "Camera/Camera.hpp"
+#include "Core/Mem.hpp"
+#include "Core/Platform.hpp"
+#include "Math/FastMath.hpp"
+#include "Math/Shapes.hpp"
+#include "Math/Vector.hpp"
 
 namespace pip3D
 {
-
-    struct SpatialSource
+    struct Sound
     {
-        pipcore::SoundHandle handle;
-        Vector3 worldPos;
+        const uint8_t *data;
+        size_t size;
+    };
+
+    [[nodiscard]] inline pipcore::Audio *audio() noexcept
+    {
+#if PIPCORE_ENABLE_AUDIO
+        pipcore::Platform *p = pipcore::GetPlatform();
+        return p ? p->audio() : nullptr;
+#else
+        return nullptr;
+#endif
+    }
+
+    namespace detail::mixer
+    {
+        inline pipcore::SoundHandle play(pipcore::Audio *a, const Sound &c, uint16_t gl, uint16_t gr, pipcore::Bus bus, uint8_t priority) noexcept
+        {
+#if PIPCORE_ENABLE_AUDIO
+            return a->play(c.data, c.size, 1.0f, gl, gr, bus, priority);
+#else
+            (void)a, (void)c, (void)gl, (void)gr, (void)bus, (void)priority;
+            return {};
+#endif
+        }
+        inline void stop(pipcore::Audio *a, pipcore::SoundHandle h) noexcept
+        {
+#if PIPCORE_ENABLE_AUDIO
+            a->stop(h);
+#else
+            (void)a, (void)h;
+#endif
+        }
+        inline void pause(pipcore::Audio *a, pipcore::SoundHandle h) noexcept
+        {
+#if PIPCORE_ENABLE_AUDIO
+            a->pause(h);
+#else
+            (void)a, (void)h;
+#endif
+        }
+        inline void resume(pipcore::Audio *a, pipcore::SoundHandle h) noexcept
+        {
+#if PIPCORE_ENABLE_AUDIO
+            a->resume(h);
+#else
+            (void)a, (void)h;
+#endif
+        }
+        inline void gains(pipcore::Audio *a, pipcore::SoundHandle h, uint16_t gl, uint16_t gr) noexcept
+        {
+#if PIPCORE_ENABLE_AUDIO
+            a->setVoiceGains(h, gl, gr);
+#else
+            (void)a, (void)h, (void)gl, (void)gr;
+#endif
+        }
+        inline void hook(pipcore::Audio *a, pipcore::Audio::MixHook fn, void *user) noexcept
+        {
+#if PIPCORE_ENABLE_AUDIO
+            a->setMixHook(fn, user);
+#else
+            (void)a, (void)fn, (void)user;
+#endif
+        }
+    }
+
+    struct SoundOpts
+    {
+        float volume = 1.0f;
         float refDistance = 4.0f;
         float maxDistance = 40.0f;
         float rolloff = 1.0f;
-        float volume = 1.0f;
-        bool active = false;
+        pipcore::Bus bus = pipcore::Bus::SFX;
+        uint8_t priority = 5;
     };
 
-    struct ReverbProbe
+    enum Room : uint8_t
     {
-        static constexpr uint8_t N_RAYS = 10;
-
-        float distances[N_RAYS] = {};
-        bool hits[N_RAYS] = {};
-        uint8_t hitCount = 0;
-        uint16_t t60_ms = 0;
-        bool roomClosed = false;
-        float avgDist = 0.0f;
-        float nearestWall = 0.0f;
+        Off,
+        Small,
+        Medium,
+        Hall,
+        Cave,
+        Auto
     };
+    using pipcore::Bus;
+    using enum pipcore::Bus;
 
     class SpatialAudio
     {
     public:
-        static constexpr float kMinBleed = 0.10f;
-        static constexpr float kBackAttenuation = 0.15f;
-        static constexpr float kHalfPi = 1.57079632679489661923f;
-
-        SpatialAudio() = default;
-
-        void bindPhysics(PhysicsWorld *w) noexcept { _physics = w; }
-
-        void enableReverb(bool on) noexcept
+        void bindPhysics(const RayCaster *w) noexcept { _physics = w; }
+        pipcore::SoundHandle play(const Sound &c, const Vector3 &pos, const SoundOpts &o = {}) noexcept
         {
-            _reverbEnabled = on;
-            _reverb.setEnabled(on);
+            return start(c, true, pos, o, o.volume);
         }
 
-        void setReverbAbsorption(float alpha) noexcept
+        pipcore::SoundHandle play(const Sound &c, float volume = 1.0f, pipcore::Bus bus = pipcore::Bus::UI) noexcept
         {
-            _reverbAlpha = clamp(alpha, 0.01f, 1.0f);
+            SoundOpts o;
+            o.bus = bus;
+            return start(c, false, Vector3(0.0f, 0.0f, 0.0f), o, volume);
         }
 
-        void setReverbWet(float wet01) noexcept { _reverb.setWet(wet01); }
-
-        void attachToAudio(pipcore::Audio &a) noexcept
+        pipcore::SoundHandle music(const Sound &c, float fade = 1.5f, float volume = 1.0f) noexcept
         {
-            _audio = &a;
-            a.setMixHook(&SpatialAudio::mixHookTrampoline, &_reverb);
+            if (c.data == _musicData && playing(_music))
+                return _music;
+            if (!ready())
+                return {};
+            const pipcore::SoundHandle old = _music;
+            stop(old, fade);
+            SoundOpts o;
+            o.bus = pipcore::Bus::MUSIC;
+            o.priority = 9;
+            const float v0 = fade > 0.0f ? 0.0f : volume;
+            pipcore::SoundHandle h = start(c, false, Vector3(0.0f, 0.0f, 0.0f), o, v0);
+            if (h.id == 0 && old.id != 0)
+            {
+                stop(old);
+                h = start(c, false, Vector3(0.0f, 0.0f, 0.0f), o, v0);
+            }
+            if (h.id != 0 && fade > 0.0f)
+                this->fade(h, volume, fade);
+            _music = h;
+            _musicData = h.id != 0 ? c.data : nullptr;
+            return h;
         }
 
-        void update(const Camera &camera) noexcept
+        void stopMusic(float fade = 1.5f) noexcept
         {
-            pipcore::Audio *a = getAudio();
-            if (!a || !a->ready())
+            stop(_music, fade);
+            _music = {};
+            _musicData = nullptr;
+        }
+
+        void stop(pipcore::SoundHandle h, float fade = 0.0f) noexcept
+        {
+            if (h.id == 0)
+                return;
+            Source *s = find(h);
+            if (s && fade > 0.0f && !s->paused)
+            {
+                this->fade(h, 0.0f, fade);
+                s->stopAtEnd = true;
+                return;
+            }
+            if (pipcore::Audio *a = ready())
+                detail::mixer::stop(a, h);
+            if (s)
+                s->used = false;
+        }
+
+        void pause(pipcore::SoundHandle h) noexcept
+        {
+            Source *s = find(h);
+            pipcore::Audio *a = ready();
+            if (!s || !a || s->paused)
+                return;
+            detail::mixer::pause(a, h);
+            s->paused = true;
+            if (s->endMs != 0)
+                s->endMs = remaining(s->endMs);
+        }
+
+        void resume(pipcore::SoundHandle h) noexcept
+        {
+            Source *s = find(h);
+            pipcore::Audio *a = ready();
+            if (!s || !a || !s->paused)
+                return;
+            detail::mixer::resume(a, h);
+            s->paused = false;
+            if (s->endMs != 0)
+                s->endMs += nowMs();
+        }
+
+        void move(pipcore::SoundHandle h, const Vector3 &pos) noexcept
+        {
+            if (Source *s = find(h))
+                s->pos = pos;
+        }
+
+        void volume(pipcore::SoundHandle h, float v) noexcept
+        {
+            Source *s = find(h);
+            if (!s)
+                return;
+            s->vol = v;
+            s->rate = 0.0f;
+            if (pipcore::Audio *a = ready())
+                apply(*s, *a);
+        }
+
+        void fade(pipcore::SoundHandle h, float to, float seconds) noexcept
+        {
+            Source *s = find(h);
+            if (!s)
+                return;
+            if (seconds <= 0.0f)
+            {
+                volume(h, to);
+                return;
+            }
+            s->to = to;
+            s->rate = (to - s->vol) / (seconds * 1000.0f);
+            s->stopAtEnd = false;
+        }
+
+        [[nodiscard]] bool playing(pipcore::SoundHandle h) noexcept
+        {
+            const Source *s = find(h);
+            return s && (s->paused || s->endMs == 0 || static_cast<int32_t>(nowMs() - s->endMs) <= 0);
+        }
+
+        void update(const Camera &cam) noexcept
+        {
+            _pos = cam.eye;
+            _fwd = cam.forward();
+            _right = cam.right();
+            pipcore::Audio *a = ready();
+            if (!a)
                 return;
 
-            for (size_t i = 0; i < MAX_SPATIAL_SOURCES; ++i)
+            const uint32_t now = nowMs();
+            const float dt = _last == 0 ? 0.0f : static_cast<float>(now - _last);
+            _last = now;
+            if (_src)
+                for (size_t i = 0; i < kSources; ++i)
+                {
+                    Source &s = _src[i];
+                    if (!s.used)
+                        continue;
+                    if (!s.paused && s.endMs != 0 && static_cast<int32_t>(now - s.endMs) > 0)
+                    {
+                        s.used = false;
+                        continue;
+                    }
+                    bool moved = s.at;
+                    if (s.rate != 0.0f)
+                    {
+                        s.vol += s.rate * dt;
+                        if (s.rate > 0.0f ? s.vol >= s.to : s.vol <= s.to)
+                        {
+                            s.vol = s.to;
+                            s.rate = 0.0f;
+                            if (s.stopAtEnd)
+                            {
+                                detail::mixer::stop(a, s.h);
+                                s.used = false;
+                                continue;
+                            }
+                        }
+                        moved = true;
+                    }
+                    if (moved)
+                        apply(s, *a);
+                }
+            if (_auto)
+                probe();
+            else if (_release && _reverb.idle())
             {
-                SpatialSource &s = _sources[i];
-                if (!s.active)
-                    continue;
-                uint16_t gL = 0, gR = 0;
-                computeGains(camera, s.worldPos, s.refDistance, s.maxDistance,
-                             s.rolloff, s.volume, gL, gR);
-                a->setVoiceGains(s.handle, gL, gR);
-            }
-
-            ++_frameCounter;
-            if ((_frameCounter % kReverbUpdatePeriod) == 0)
-            {
-                castRays(camera.position);
-                computeRoomProperties();
-                pushReverbProfile();
+                _reverb.release();
+                _release = false;
             }
         }
 
-        pipcore::SoundHandle play3D(
-            const uint8_t *pacData, size_t pacSize,
-            const Camera &camera, const Vector3 &worldPos,
-            float refDistance = 4.0f, float maxDistance = 40.0f,
-            float rolloff = 1.0f, float volume = 1.0f,
-            pipcore::Bus bus = pipcore::Bus::SFX, uint8_t priority = 5) noexcept
+        void room(Room r) noexcept
         {
-            pipcore::Audio *a = getAudio();
+            if (!ready())
+                return;
+            _auto = (r == Room::Auto);
+            _probeIdx = 0;
+            _open = 0;
+            _closed = false;
+            _release = (r == Room::Off);
+            switch (r)
+            {
+            case Room::Small:
+                _reverb.set(0.45f, 0.5f, 0.20f, 0.3f);
+                break;
+            case Room::Medium:
+                _reverb.set(0.9f, 0.45f, 0.22f, 0.5f);
+                break;
+            case Room::Hall:
+                _reverb.set(2.0f, 0.35f, 0.25f, 0.8f);
+                break;
+            case Room::Cave:
+                _reverb.set(3.8f, 0.25f, 0.30f, 1.0f);
+                break;
+            default:
+                _reverb.off();
+                break;
+            }
+        }
+
+        void reverb(float t60, float wet = 0.25f, float damp = 0.4f, float size = 0.5f) noexcept
+        {
+            if (!ready())
+                return;
+            _auto = false;
+            _release = wet <= 0.0f;
+            _reverb.set(t60, damp, wet, size);
+        }
+
+        void absorption(float alpha) noexcept { _alpha = clamp(alpha, 0.01f, 1.0f); }
+
+    private:
+        static constexpr size_t kSources = 16;
+        static constexpr uint8_t kRays = 10;
+        static constexpr uint8_t kRaysPerUpdate = 2;
+        static constexpr float kRayMax = 60.0f;
+        static constexpr float kBleed = 0.10f;
+        static constexpr float kBackCut = 0.15f;
+        static constexpr Vector3 kDirs[kRays] = {
+            Vector3(1.0f, 0.0f, 0.0f), Vector3(-1.0f, 0.0f, 0.0f),
+            Vector3(0.0f, 1.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f),
+            Vector3(0.0f, 0.0f, 1.0f), Vector3(0.0f, 0.0f, -1.0f),
+            Vector3(0.70710678f, 0.0f, 0.70710678f), Vector3(-0.70710678f, 0.0f, 0.70710678f),
+            Vector3(0.70710678f, 0.0f, -0.70710678f), Vector3(-0.70710678f, 0.0f, -0.70710678f)};
+
+        struct Source
+        {
+            pipcore::SoundHandle h;
+            uint16_t lastL = 0xFFFF, lastR = 0xFFFF;
+            Vector3 pos;
+            float vol = 1.0f, ref = 4.0f, max = 40.0f, roll = 1.0f;
+            float to = 0.0f, rate = 0.0f;
+            uint32_t endMs = 0;
+            bool used = false, at = false, paused = false, stopAtEnd = false;
+        };
+
+        Source *_src = nullptr;
+        const RayCaster *_physics = nullptr;
+        const uint8_t *_musicData = nullptr;
+        detail::reverb::Reverb _reverb;
+        pipcore::SoundHandle _music;
+        Vector3 _pos{0.0f, 0.0f, 0.0f}, _fwd{0.0f, 0.0f, 1.0f}, _right{1.0f, 0.0f, 0.0f};
+        float _dist[kRays] = {};
+        float _alpha = 0.2f;
+        float _t60 = 0.0f;
+        uint32_t _last = 0;
+        uint8_t _probeIdx = 0;
+        uint8_t _open = 0;
+        bool _closed = false;
+        bool _auto = false;
+        bool _release = false;
+        bool _hooked = false;
+
+        pipcore::Audio *ready() noexcept
+        {
+            pipcore::Audio *a = audio();
+            if (!a || !a->ready())
+                return nullptr;
+            if (!_hooked)
+            {
+                detail::mixer::hook(a, &SpatialAudio::mix, &_reverb);
+                _hooked = true;
+            }
+            return a;
+        }
+
+        pipcore::SoundHandle start(const Sound &c, bool at, const Vector3 &pos, const SoundOpts &o, float vol) noexcept
+        {
+            pipcore::Audio *a = ready();
             if (!a)
                 return {};
-
-            uint16_t gL = 0, gR = 0;
-            computeGains(camera, worldPos, refDistance, maxDistance, rolloff, volume, gL, gR);
-
-            pipcore::SoundHandle h = a->play(pacData, pacSize, 1.0f, gL, gR, bus, priority);
-
-            if (h.id != 0)
+            Source t;
+            t.at = at;
+            t.pos = pos;
+            t.vol = vol;
+            t.ref = o.refDistance;
+            t.max = o.maxDistance;
+            t.roll = o.rolloff;
+            uint16_t gl, gr;
+            gains(t, gl, gr);
+            const pipcore::SoundHandle h = detail::mixer::play(a, c, gl, gr, o.bus, o.priority);
+            if (h.id == 0)
+                return h;
+            if (Source *s = slot())
             {
-                for (size_t i = 0; i < MAX_SPATIAL_SOURCES; ++i)
-                {
-                    if (!_sources[i].active)
-                    {
-                        _sources[i].handle = h;
-                        _sources[i].worldPos = worldPos;
-                        _sources[i].refDistance = refDistance;
-                        _sources[i].maxDistance = maxDistance;
-                        _sources[i].rolloff = rolloff;
-                        _sources[i].volume = volume;
-                        _sources[i].active = true;
-                        break;
-                    }
-                }
+                t.h = h;
+                t.lastL = gl;
+                t.lastR = gr;
+                t.endMs = endTime(c);
+                t.used = true;
+                *s = t;
             }
             return h;
         }
 
-        void setPosition(pipcore::SoundHandle h, const Vector3 &pos) noexcept
+        Source *slot() noexcept
         {
-            if (SpatialSource *s = findSource(h))
-                s->worldPos = pos;
-        }
-
-        void stop(pipcore::SoundHandle h) noexcept
-        {
-            if (h.id == 0)
-                return;
-            if (pipcore::Audio *a = getAudio())
-                a->stop(h);
-            if (SpatialSource *s = findSource(h))
-                s->active = false;
-        }
-
-        [[nodiscard]] const ReverbProbe &probe() const noexcept { return _probe; }
-        [[nodiscard]] const Reverb &reverb() const noexcept { return _reverb; }
-        [[nodiscard]] bool reverbEnabled() const noexcept { return _reverbEnabled; }
-        [[nodiscard]] float absorption() const noexcept { return _reverbAlpha; }
-
-    private:
-        static constexpr size_t MAX_SPATIAL_SOURCES = 16;
-        static constexpr Vector3 kRayDirs[ReverbProbe::N_RAYS] = {
-            Vector3(1.0f, 0.0f, 0.0f),
-            Vector3(-1.0f, 0.0f, 0.0f),
-            Vector3(0.0f, 0.0f, 1.0f),
-            Vector3(0.0f, 0.0f, -1.0f),
-            Vector3(0.70710678f, 0.0f, 0.70710678f),
-            Vector3(-0.70710678f, 0.0f, 0.70710678f),
-            Vector3(0.70710678f, 0.0f, -0.70710678f),
-            Vector3(-0.70710678f, 0.0f, -0.70710678f),
-            Vector3(0.0f, 1.0f, 0.0f),
-            Vector3(0.0f, -1.0f, 0.0f),
-        };
-
-        static constexpr uint8_t kCardinalIdx[6] = {0, 1, 8, 9, 2, 3};
-
-        static constexpr float kSpeedOfSound = 343.0f;
-        static constexpr float kFdnRate = 22050.0f / 2.0f;
-        static constexpr float kSabineK = 0.161f;
-        static constexpr float kRayMaxDist = 60.0f;
-        static constexpr uint32_t kReverbUpdatePeriod = 6;
-
-        SpatialSource _sources[MAX_SPATIAL_SOURCES] = {};
-        PhysicsWorld *_physics = nullptr;
-        pipcore::Audio *_audio = nullptr;
-        ReverbProbe _probe;
-        Reverb _reverb;
-        float _reverbAlpha = 0.20f;
-        bool _reverbEnabled = true;
-        uint32_t _frameCounter = 0;
-
-        pipcore::Audio *getAudio() noexcept
-        {
-            if (_audio)
-                return _audio;
-            pipcore::Platform *p = pipcore::GetPlatform();
-            return p ? p->audio() : nullptr;
-        }
-
-        SpatialSource *findSource(pipcore::SoundHandle h) noexcept
-        {
-            if (h.id == 0)
-                return nullptr;
-            for (size_t i = 0; i < MAX_SPATIAL_SOURCES; ++i)
-                if (_sources[i].active && _sources[i].handle.id == h.id)
-                    return &_sources[i];
+            if (!_src)
+            {
+                void *m = memAllocHot(sizeof(Source) * kSources, 4);
+                if (!m)
+                    return nullptr;
+                _src = new (m) Source[kSources];
+            }
+            const uint32_t now = nowMs();
+            for (size_t i = 0; i < kSources; ++i)
+            {
+                Source &s = _src[i];
+                if (s.used && !s.paused && s.endMs != 0 && static_cast<int32_t>(now - s.endMs) > 0)
+                    s.used = false;
+                if (!s.used)
+                    return &s;
+            }
             return nullptr;
         }
 
-        PIP3D_FORCE_INLINE void computeGains(
-            const Camera &cam, const Vector3 &pos,
-            float refDist, float maxDist, float rolloff, float volume,
-            uint16_t &outGainL_q15, uint16_t &outGainR_q15) noexcept
+        Source *find(pipcore::SoundHandle h) noexcept
         {
-            const Vector3 toSrc = pos - cam.position;
-            const float distSq = toSrc.lengthSquared();
-
-            if (distSq <= 1e-8f)
-            {
-                const uint16_t v_q15 = static_cast<uint16_t>(clamp(volume, 0.0f, 1.0f) * 32767.0f);
-                outGainL_q15 = v_q15;
-                outGainR_q15 = v_q15;
-                return;
-            }
-
-            const float invDist = FastMath::fastInvSqrt(distSq);
-            const float dist = distSq * invDist;
-            const Vector3 dir = toSrc * invDist;
-
-            if (dist > maxDist)
-            {
-                outGainL_q15 = 0;
-                outGainR_q15 = 0;
-                return;
-            }
-
-            float att = refDist / (refDist + rolloff * fmaxf(0.0f, dist - refDist));
-            att = clamp(att, 0.0f, 1.0f);
-
-            const float fwdDot = dir.dot(cam.forward());
-            att *= 1.0f - kBackAttenuation * (1.0f - fwdDot);
-
-            const float pan = clamp(dir.dot(cam.right()), -1.0f, 1.0f);
-            const float angle = (pan * 0.5f + 0.5f) * kHalfPi;
-            float sinA, cosA;
-            FastMath::fastSinCos(angle, sinA, cosA);
-
-            const float rawGainL = cosA * (1.0f - kMinBleed) + kMinBleed;
-            const float rawGainR = sinA * (1.0f - kMinBleed) + kMinBleed;
-
-            outGainL_q15 = static_cast<uint16_t>(clamp(rawGainL * att * volume, 0.0f, 1.0f) * 32767.0f);
-            outGainR_q15 = static_cast<uint16_t>(clamp(rawGainR * att * volume, 0.0f, 1.0f) * 32767.0f);
+            if (h.id != 0 && _src)
+                for (size_t i = 0; i < kSources; ++i)
+                    if (_src[i].used && _src[i].h.id == h.id)
+                        return &_src[i];
+            return nullptr;
         }
 
-        void castRays(const Vector3 &origin) noexcept
+        void apply(Source &s, pipcore::Audio &a) noexcept
         {
-            _probe.hitCount = 0;
-            _probe.avgDist = 0.0f;
-            _probe.nearestWall = kRayMaxDist;
-            for (uint8_t i = 0; i < ReverbProbe::N_RAYS; ++i)
+            uint16_t gl, gr;
+            gains(s, gl, gr);
+            if (gl == s.lastL && gr == s.lastR)
+                return;
+            s.lastL = gl;
+            s.lastR = gr;
+            detail::mixer::gains(&a, s.h, gl, gr);
+        }
+
+        void gains(const Source &s, uint16_t &gl, uint16_t &gr) const noexcept
+        {
+            const float vol = s.vol < 0.0f ? 0.0f : s.vol;
+            if (!s.at)
             {
-                _probe.hits[i] = false;
-                _probe.distances[i] = 0.0f;
+                gl = gr = q15(vol);
+                return;
             }
+            const Vector3 d = s.pos - _pos;
+            const float d2 = d.lengthSquared();
+            if (d2 <= 1e-8f)
+            {
+                gl = gr = q15(vol);
+                return;
+            }
+            const float inv = fastInvSqrt(d2);
+            const float dist = d2 * inv;
+            if (dist > s.max)
+            {
+                gl = gr = 0;
+                return;
+            }
+            const Vector3 dir = d * inv;
+            float att = s.ref / (s.ref + s.roll * maxf(0.0f, dist - s.ref));
+            att *= 1.0f - kBackCut * (1.0f - dir.dot(_fwd));
+            att *= clamp((s.max - dist) * (4.0f / s.max), 0.0f, 1.0f);
+            const float pan = clamp(dir.dot(_right), -1.0f, 1.0f);
+            float sn, cs;
+            fastSinCos((pan * 0.5f + 0.5f) * kHalfPi, sn, cs);
+            gl = q15((cs * (1.0f - kBleed) + kBleed) * att * vol);
+            gr = q15((sn * (1.0f - kBleed) + kBleed) * att * vol);
+        }
+
+        static uint32_t endTime(const Sound &c) noexcept
+        {
+            uint16_t flags;
+            uint32_t rate, frames;
+            std::memcpy(&flags, c.data + 6, 2);
+            std::memcpy(&rate, c.data + 8, 4);
+            std::memcpy(&frames, c.data + 16, 4);
+            if ((flags & 1u) || rate == 0)
+                return 0;
+            return nowMs() + 100 + static_cast<uint32_t>(static_cast<uint64_t>(frames) * 1000 / rate);
+        }
+
+        static uint32_t remaining(uint32_t endMs) noexcept
+        {
+            const int32_t left = static_cast<int32_t>(endMs - nowMs());
+            return left > 1 ? static_cast<uint32_t>(left) : 1u;
+        }
+
+        static uint32_t nowMs() noexcept { return pipcore::GetPlatform()->nowMs(); }
+        static uint16_t q15(float v) noexcept { return static_cast<uint16_t>(clamp(v, 0.0f, 1.0f) * 32767.0f); }
+
+        void probe() noexcept
+        {
             if (!_physics)
                 return;
-
-            for (uint8_t i = 0; i < ReverbProbe::N_RAYS; ++i)
+            for (uint8_t n = 0; n < kRaysPerUpdate; ++n)
             {
-                Ray ray(origin, kRayDirs[i]);
                 RaycastHit hit;
-                if (_physics->raycast(ray, hit, kRayMaxDist) && hit.hit)
+                hit.hit = false;
+                const bool ok = _physics->raycast(Ray(_pos, kDirs[_probeIdx]), hit, kRayMax) && hit.hit;
+                _dist[_probeIdx] = ok ? hit.distance : 0.0f;
+                if (++_probeIdx == kRays)
                 {
-                    _probe.hits[i] = true;
-                    _probe.distances[i] = hit.distance;
-                    _probe.avgDist += hit.distance;
-                    if (hit.distance < _probe.nearestWall)
-                        _probe.nearestWall = hit.distance;
-                    _probe.hitCount++;
+                    _probeIdx = 0;
+                    solve();
                 }
             }
-            if (_probe.hitCount > 0)
-                _probe.avgDist /= _probe.hitCount;
         }
 
-        void computeRoomProperties() noexcept
+        void solve() noexcept
         {
-
-            bool allHit = true;
             for (uint8_t i = 0; i < 6; ++i)
-                if (!_probe.hits[kCardinalIdx[i]])
+                if (_dist[i] <= 0.0f)
                 {
-                    allHit = false;
-                    break;
+                    if (++_open >= 2 && _closed)
+                    {
+                        _closed = false;
+                        _reverb.off();
+                    }
+                    return;
                 }
-
-            _probe.roomClosed = allHit;
-            if (!allHit)
-            {
-                _probe.t60_ms = 0;
-                return;
-            }
-
-            const float xp = _probe.distances[kCardinalIdx[0]];
-            const float xm = _probe.distances[kCardinalIdx[1]];
-            const float yp = _probe.distances[kCardinalIdx[2]];
-            const float ym = _probe.distances[kCardinalIdx[3]];
-            const float zp = _probe.distances[kCardinalIdx[4]];
-            const float zm = _probe.distances[kCardinalIdx[5]];
-
-            const float roomW = xp + xm;
-            const float roomH = yp + ym;
-            const float roomD = zp + zm;
-            const float volume = roomW * roomH * roomD;
-            const float surface = 2.0f * (roomW * roomH + roomH * roomD + roomW * roomD);
-
-            if (surface > 1.0f && _reverbAlpha > 0.001f)
-            {
-                float t60_s = kSabineK * volume / (surface * _reverbAlpha);
-                t60_s = clamp(t60_s, 0.10f, 5.00f);
-                _probe.t60_ms = static_cast<uint16_t>(t60_s * 1000.0f);
-            }
-            else
-            {
-                _probe.t60_ms = 0;
-            }
+            _open = 0;
+            const float w = _dist[0] + _dist[1], h = _dist[2] + _dist[3], l = _dist[4] + _dist[5];
+            const float vol = w * h * l;
+            const float area = 2.0f * (w * h + h * l + w * l);
+            float t60 = 0.161f * vol / (area * _alpha);
+            t60 = clamp(t60, 0.15f, 5.0f);
+            _t60 = _closed ? _t60 + (t60 - _t60) * 0.4f : t60;
+            _closed = true;
+            const float mean = (w + h + l) * (1.0f / 3.0f);
+            const float k = clamp((_t60 - 0.15f) / 4.85f, 0.0f, 1.0f);
+            _reverb.set(_t60, clamp(_alpha * 2.5f, 0.0f, 0.9f), 0.22f + 0.1f * k, clamp(mean * (1.0f / 14.0f), 0.0f, 1.0f));
         }
 
-        void pushReverbProfile() noexcept
+        static void mix(int32_t *l, int32_t *r, size_t frames, void *user) noexcept
         {
-            if (!_reverbEnabled || !_probe.roomClosed || _probe.hitCount < 4)
-            {
-
-                _reverb.setEnabled(false);
-                return;
-            }
-
-            ReverbProfile p;
-            p.enable = true;
-            p.t60_ms = _probe.t60_ms;
-
-            const float t60 = static_cast<float>(_probe.t60_ms);
-            const float t60_log = log10f(fmaxf(t60, 1.0f));
-            const float t = clamp((t60_log - 2.0f) / (3.477f - 2.0f), 0.0f, 1.0f);
-            const float wetEarly = 0.40f - 0.20f * t;
-            const float wetLate = 0.30f + 0.25f * t;
-            p.wetEarly_q15 = static_cast<uint16_t>(wetEarly * 32767.0f);
-            p.wetLate_q15 = static_cast<uint16_t>(wetLate * 32767.0f);
-
-            struct Tap
-            {
-                float dist;
-                uint8_t rayIdx;
-            };
-            Tap taps[ReverbProbe::N_RAYS];
-            uint8_t nTaps = 0;
-            for (uint8_t i = 0; i < ReverbProbe::N_RAYS; ++i)
-            {
-                if (!_probe.hits[i] || _probe.distances[i] < 1.5f)
-                    continue;
-                taps[nTaps].dist = _probe.distances[i];
-                taps[nTaps].rayIdx = i;
-                ++nTaps;
-            }
-
-            for (uint8_t i = 1; i < nTaps; ++i)
-            {
-                Tap key = taps[i];
-                int j = i - 1;
-                while (j >= 0 && taps[j].dist > key.dist)
-                {
-                    taps[j + 1] = taps[j];
-                    --j;
-                }
-                taps[j + 1] = key;
-            }
-
-            const uint8_t count = (nTaps < ReverbProfile::MAX_EARLY) ? nTaps : ReverbProfile::MAX_EARLY;
-            p.earlyCount = count;
-
-            for (uint8_t i = 0; i < count; ++i)
-            {
-                const float dist = taps[i].dist;
-                const float delaySec = (2.0f * dist) / kSpeedOfSound;
-                uint16_t delaySamples = static_cast<uint16_t>(delaySec * kFdnRate);
-                if (delaySamples >= 1024)
-                    delaySamples = 1023;
-                float gain = 1.0f / sqrtf(fmaxf(dist, 1.0f));
-                if (gain > 1.0f)
-                    gain = 1.0f;
-                gain *= 0.5f;
-                p.earlyDelay[i] = delaySamples;
-                p.earlyGain[i] = static_cast<int16_t>(gain * 32767.0f);
-            }
-
-            _reverb.setProfile(p);
-        }
-
-        static void mixHookTrampoline(int32_t *mixL, int32_t *mixR,
-                                      size_t frames, void *user) noexcept
-        {
-            static_cast<Reverb *>(user)->process(mixL, mixR, frames);
+            static_cast<detail::reverb::Reverb *>(user)->process(l, r, frames);
         }
     };
 
     inline SpatialAudio spatialAudio;
-
-    [[nodiscard]] inline pipcore::Audio *audio() noexcept
-    {
-        pipcore::Platform *p = pipcore::GetPlatform();
-        return p ? p->audio() : nullptr;
-    }
 }

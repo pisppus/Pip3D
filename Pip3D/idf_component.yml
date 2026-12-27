@@ -1,9 +1,26 @@
-version: "0.3.0"
-description: "Pip3D - software 3D renderer, physics and particle engine for ESP32-S3 (no PSRAM), built on top of the PipCore kernel."
+version: "1.0.0"
+description: "Fast and lightweight 3D engine for ESP32-S3 with software rendering, real-time and baked lighting, effects, physics, characters and spatial audio. Built on PipCore."
 url: "https://github.com/pisppus/pip3D"
+repository: "https://github.com/pisppus/pip3D.git"
 license: "MIT"
 targets:
+  - esp32
+  - esp32s2
   - esp32s3
+  - esp32c6
+tags:
+  - 3d-engine
+  - game-engine
+  - renderer
+  - graphics
+  - lighting
+  - physics
+  - particles
+  - audio
+  - spatial-audio
+  - esp32s3
+  - simd
 dependencies:
   idf: ">=6.0"
-  pisppus/PipCore: "^2.0.0"
+  pisppus/PipCore:
+    version: "^2.1.0"

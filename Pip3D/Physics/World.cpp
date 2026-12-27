@@ -1,1141 +1,554 @@
-#include "World.hpp"
-
-#include <cmath>
 #include <cfloat>
+#include <cstring>
 
-#include "Debug/Logging.hpp"
+#include "Physics/Shared.hpp"
+#include "Physics/Collision/StaticBoxes.hpp"
+#include "Core/Mem.hpp"
+#include "Core/Timing.hpp"
+#include "Rendering/Mesh/Instance.hpp"
+#include "Math/Color.hpp"
+
+#if PIP3D_ENABLE_GIZMOS
 #include "Debug/Gizmos.hpp"
-#include "Core/Color.hpp"
-#include "Collision/Sweep.hpp"
-#include "Collision/Narrowphase.hpp"
-#include "RigidBody/Buoyancy.hpp"
+#endif
 
 namespace pip3D
 {
-
-    PhysicsWorld::PhysicsWorld()
-        : bodyCount_(0),
-          constraintCount_(0),
-          waterZoneCount_(0),
-          contactCount_(0),
-          gravity(0, -9.81f, 0),
-          gravityMag_(9.81f),
-          fixedTimeStep(PhysicsConfig::DEFAULT_FIXED_TIMESTEP),
-          accumulator(0.0f)
+    using namespace detail;
+    namespace detail
     {
-        for (int i = 0; i < kMaxBodies; ++i)
+        volatile uint8_t g_physicsBusy = 0;
+        void physicsWait()
         {
-            sleepSupported_[i] = false;
-            sleepDeepPen_[i] = false;
-            sleepGravityDriven_[i] = false;
+            while (g_physicsBusy)
+                __sync_synchronize();
         }
-        for (int i = 0; i < kMaxContacts; ++i)
-            activeContacts_[i] = nullptr;
 
-#if PIP3D_TARGET_ESP32
-        spawnPhysicsTask();
-#endif
+        Body &Phys::ground()
+        {
+            static Body g(BodyType::Static);
+            return g;
+        }
     }
 
+    uint16_t Phys::find(Body **slots, uint16_t i)
+    {
+        while (slots[i]->island_ != i)
+        {
+            const uint16_t p = slots[i]->island_;
+            slots[i]->island_ = slots[p]->island_;
+            i = p;
+        }
+        return i;
+    }
+
+    void Phys::unite(Body **slots, uint16_t a, uint16_t b)
+    {
+        a = Phys::find(slots, a);
+        b = Phys::find(slots, b);
+        if (a != b)
+            slots[a > b ? a : b]->island_ = a < b ? a : b;
+    }
+
+    PhysicsWorld::PhysicsWorld() = default;
     PhysicsWorld::~PhysicsWorld()
     {
-#if PIP3D_TARGET_ESP32
-        if (physicsTask_)
-        {
-            physicsStop_ = true;
+        join();
+        task_.kill();
+        for (int i = 0; i < slotEnd_; ++i)
+            if (slots_[i])
+                slots_[i]->world_ = nullptr;
+        for (int i = 0; i < jointCount_; ++i)
+            joints_[i]->world_ = nullptr;
+        for (Rope *r = ropes_; r; r = r->next_)
+            r->world_ = nullptr;
+        memFree(slots_);
+        memFree(sap_);
+        memFree(moves_);
+        for (int i = 0; i < manCap_ / Phys::kBlock; ++i)
+            memFree(blocks_[i]);
+        memFree(blocks_);
+        memFree(free_);
+        memFree(keys_[0]);
+        memFree(keys_[1]);
+        memFree(pairSlot_[0]);
+        memFree(pairSlot_[1]);
+        memFree(joints_);
+    }
+
+    void PhysicsWorld::join() const
+    {
+        while (pending_)
             __sync_synchronize();
-            xTaskNotifyGive(physicsTask_);
-            vTaskDelay(pdMS_TO_TICKS(10));
-            vTaskDelete(physicsTask_);
-            physicsTask_ = nullptr;
+    }
+
+    Body *PhysicsWorld::body(int i) const
+    {
+        join();
+        return (i >= 0 && i < sapCount_) ? slots_[sap_[i]] : nullptr;
+    }
+
+    void PhysicsWorld::setRate(int hz, int substeps)
+    {
+        join();
+        hz = hz < 15 ? 15 : (hz > 480 ? 480 : hz);
+        h_ = 1.0f / static_cast<float>(hz);
+        substeps_ = static_cast<uint8_t>(substeps < 1 ? 1 : (substeps > 8 ? 8 : substeps));
+    }
+
+    bool PhysicsWorld::grow()
+    {
+        const int cap = slotCap_ ? slotCap_ * 2 : 16;
+        if (cap > 0x7FFF || !regrow(slots_, slotEnd_, cap) || !regrow(sap_, sapCount_, cap))
+            return false;
+        slotCap_ = static_cast<uint16_t>(cap);
+        return true;
+    }
+
+    bool PhysicsWorld::add(Body *b)
+    {
+        join();
+        if (!b || b->world_)
+            return b && b->world_ == this;
+        int slot = -1;
+        for (int i = 0; i < slotEnd_; ++i)
+            if (!slots_[i])
+            {
+                slot = i;
+                break;
+            }
+        if (slot < 0)
+        {
+            if (slotEnd_ == slotCap_ && !grow())
+                return false;
+            slot = slotEnd_++;
+        }
+        slots_[slot] = b;
+        sap_[sapCount_++] = static_cast<uint16_t>(slot);
+        b->index_ = static_cast<uint16_t>(slot);
+        b->island_ = static_cast<uint16_t>(slot);
+        b->world_ = this;
+        b->pc_ = b->c_;
+        b->pq_ = b->q_;
+        Phys::inertia(*b);
+        b->box_ = shapeBounds(ShapeRef{b->c_, b->q_, b->half_, b->radius_, b->hull_, b->shape_});
+        b->touch();
+        ++count_;
+        if (b->type_ == BodyType::Dynamic)
+            reserve(++dynamic_ + 4);
+        return true;
+    }
+
+    void PhysicsWorld::remove(Body *b)
+    {
+        join();
+        if (!b || b->world_ != this)
+            return;
+        for (int i = 0; i < moveCount_; ++i)
+            if (moves_[i].body == b)
+                moves_[i--] = moves_[--moveCount_];
+        while (b->joints_)
+        {
+            Joint *j = b->joints_;
+            remove(j);
+            if (b->joints_ == j)
+                b->joints_ = nullptr;
+        }
+        for (Rope *r = ropes_; r; r = r->next_)
+            for (int k = r->pinCount_ - 1; k >= 0; --k)
+                if (r->pins_[k].body == b)
+                    r->detach(r->pins_[k].node);
+        const uint16_t slot = b->index_;
+        int w = 0;
+        for (int i = 0; i < pairCount_; ++i)
+        {
+            const uint32_t key = keys_[cur_][i];
+            if ((key >> 16) == slot || (key & 0xFFFF) == slot)
+            {
+                free_[freeCount_++] = pairSlot_[cur_][i];
+                continue;
+            }
+            keys_[cur_][w] = key;
+            pairSlot_[cur_][w++] = pairSlot_[cur_][i];
+        }
+        pairCount_ = static_cast<uint16_t>(w);
+        for (int i = 0; i < sapCount_; ++i)
+            if (sap_[i] == slot)
+            {
+                memmove(sap_ + i, sap_ + i + 1, sizeof(uint16_t) * (sapCount_ - i - 1));
+                --sapCount_;
+                break;
+            }
+        slots_[slot] = nullptr;
+        while (slotEnd_ > 0 && !slots_[slotEnd_ - 1])
+            --slotEnd_;
+        b->world_ = nullptr;
+        b->index_ = 0xFFFF;
+        --count_;
+    }
+
+    bool PhysicsWorld::add(Joint *j)
+    {
+        join();
+        if (!j || j->world_)
+            return j && j->world_ == this;
+        if (jointCount_ == jointCap_)
+        {
+            const int cap = jointCap_ ? jointCap_ * 2 : 8;
+            if (!regrow(joints_, jointCount_, cap))
+                return false;
+            jointCap_ = static_cast<uint16_t>(cap);
+        }
+        joints_[jointCount_++] = j;
+        j->world_ = this;
+        j->link();
+        j->a_->touch();
+        j->b_->touch();
+        return true;
+    }
+
+    void PhysicsWorld::remove(Joint *j)
+    {
+        join();
+        if (!j || j->world_ != this)
+            return;
+        for (int i = 0; i < jointCount_; ++i)
+            if (joints_[i] == j)
+            {
+                joints_[i] = joints_[--jointCount_];
+                break;
+            }
+        j->unlink();
+        j->world_ = nullptr;
+        j->a_->touch();
+        j->b_->touch();
+    }
+
+    void PhysicsWorld::add(Rope *r)
+    {
+        join();
+        if (!r || r->world_)
+            return;
+        r->world_ = this;
+        r->next_ = ropes_;
+        ropes_ = r;
+    }
+
+    void PhysicsWorld::remove(Rope *r)
+    {
+        join();
+        for (Rope **p = &ropes_; *p; p = &(*p)->next_)
+            if (*p == r)
+            {
+                *p = r->next_;
+                r->next_ = nullptr;
+                r->world_ = nullptr;
+                return;
+            }
+    }
+
+    void PhysicsWorld::add(const StaticBoxes *boxes)
+    {
+        join();
+        boxes_ = boxes;
+        if (boxes_)
+            const_cast<StaticBoxes *>(boxes_)->build();
+    }
+
+    int PhysicsWorld::lookCount() const
+    {
+        int n = slotEnd_;
+        for (const Rope *r = ropes_; r; r = r->next_)
+            n += r->lookCount_;
+        return n;
+    }
+
+    bool PhysicsWorld::look(int i, Copy &out) const
+    {
+        if (i < slotEnd_)
+        {
+            const Body *b = slots_[i];
+            if (!b || !b->look_)
+                return false;
+            const Body::Look &l = *b->look_;
+            out.mesh = l.mesh;
+            out.position = l.position;
+            out.rotation = l.rotation;
+            out.scale = l.scale;
+            out.color = l.color;
+            return true;
+        }
+        i -= slotEnd_;
+        for (const Rope *r = ropes_; r; r = r->next_)
+        {
+            if (i >= r->lookCount_)
+            {
+                i -= r->lookCount_;
+                continue;
+            }
+            out.mesh = r->mesh_;
+            out.position = r->look_[i].position;
+            out.rotation = r->look_[i].rotation;
+            out.scale = Vector3(1.0f, 1.0f, 1.0f);
+            out.color = r->color_;
+            return true;
+        }
+        return false;
+    }
+
+    bool PhysicsWorld::queueMove(Body *b, const Vector3 &p, const Quaternion &q)
+    {
+        for (int i = 0; i < moveCount_; ++i)
+            if (moves_[i].body == b)
+            {
+                moves_[i].position = p;
+                moves_[i].rotation = q;
+                return true;
+            }
+        if (moveCount_ == moveCap_)
+        {
+            if (moveCap_ >= 128 || !regrow(moves_, moveCount_, moveCap_ ? moveCap_ * 2 : 4))
+                return false;
+            moveCap_ = static_cast<uint8_t>(moveCap_ ? moveCap_ * 2 : 4);
+        }
+        moves_[moveCount_++] = {b, p, q};
+        return true;
+    }
+
+    void PhysicsWorld::update(float dt)
+    {
+        join();
+        const int moves = moveCount_;
+        moveCount_ = 0;
+        for (int i = 0; i < moves; ++i)
+            moves_[i].body->moveTo(moves_[i].position, moves_[i].rotation);
+        dispatch();
+        syncMeshes();
+        if (!(dt > 0.0f))
+            return;
+        acc_ += dt > 0.25f ? 0.25f : dt;
+        int n = static_cast<int>(acc_ / h_);
+        if (n > cfg::kMaxBatch)
+        {
+            n = cfg::kMaxBatch;
+            acc_ = h_ * n;
+        }
+        acc_ -= h_ * n;
+        if (n <= 0)
+            return;
+        const float span = h_ * n;
+        for (int i = 0; i < sapCount_; ++i)
+        {
+            Body &b = *slots_[sap_[i]];
+            if (b.type_ != BodyType::Kinematic || !(b.flags_ & Body::kMoveTo))
+                continue;
+            b.flags_ = static_cast<uint8_t>((b.flags_ & ~Body::kMoveTo) | Body::kTarget);
+            b.v_ = (b.target_ - b.c_) * (1.0f / span);
+            Quaternion d = b.targetQ_ * b.q_.conjugate();
+            if (d.w < 0.0f)
+                d = Quaternion(-d.x, -d.y, -d.z, -d.w);
+            const float s = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+            const float ang = 2.0f * atan2f(s, d.w);
+            b.w_ = s > 1e-7f ? Vector3(d.x, d.y, d.z) * (ang / (s * span)) : Vector3();
+            b.touch();
+        }
+#if PIP3D_TARGET_ESP32
+        if (!taskTried_)
+            reserve(0);
+        if (task_.valid())
+        {
+            __sync_fetch_and_add(&g_physicsBusy, 1);
+            pending_ = static_cast<uint8_t>(n);
+            __sync_synchronize();
+            task_.notify();
+            return;
         }
 #endif
+        runSteps(n);
     }
 
-#if PIP3D_TARGET_ESP32
-    void PhysicsWorld::spawnPhysicsTask()
+    void PhysicsWorld::taskEntry(void *self)
     {
-        const BaseType_t res = xTaskCreatePinnedToCore(
-            &PhysicsWorld::physicsTaskEntry,
-            "Pip3DPhys",
-            8192,
-            this,
-            5,
-            &physicsTask_,
-            0);
-
-        if (res != pdPASS)
-        {
-            physicsTask_ = nullptr;
-            LOGE(::pip3D::Debug::LOG_MODULE_PHYSICS,
-                 "PhysicsWorld: xTaskCreatePinnedToCore failed on Core 0");
-        }
-    }
-
-    void PhysicsWorld::physicsTaskEntry(void *userData)
-    {
-        PhysicsWorld *self = static_cast<PhysicsWorld *>(userData);
-
+        PhysicsWorld *w = static_cast<PhysicsWorld *>(self);
         for (;;)
         {
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-            if (self->physicsStop_)
-                vTaskDelete(nullptr);
-
-            int stepsThisWake = 0;
-            const int kMaxStepsPerWake = PhysicsConfig::MAX_SUBSTEPS;
-
-            while (stepsThisWake < kMaxStepsPerWake)
-            {
-                __sync_synchronize();
-                const float pending = self->pendingFrameDelta_;
-                if (pending < self->fixedTimeStep)
-                    break;
-
-                self->processPendingCommands();
-                self->applyKinematicTargets();
-                self->runStepJob(self->fixedTimeStep);
-
-                self->pendingFrameDelta_ = pending - self->fixedTimeStep;
-                __sync_synchronize();
-
-                self->snapshotRenderTransforms();
-
-                ++stepsThisWake;
-                taskYIELD();
-            }
-        }
-    }
-#endif
-
-    void PhysicsWorld::processPendingCommands()
-    {
-        const int n = bodyCount_;
-        for (int i = 0; i < n; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b)
-                continue;
-
-            if (b->pendingGrabFlag)
-            {
-                b->pendingGrabFlag = false;
-                __sync_synchronize();
-                if (!b->isKinematic)
-                    b->setKinematic(true);
-            }
-
-            if (b->pendingDropFlag)
-            {
-                b->pendingDropFlag = false;
-                const Vector3 v = b->pendingDropVel;
-                __sync_synchronize();
-                if (b->isKinematic)
-                {
-                    b->setKinematic(false);
-                    b->velocity = v;
-                    b->wakeUp();
-                }
-            }
-        }
-    }
-
-    void PhysicsWorld::snapshotRenderTransforms()
-    {
-        const int n = bodyCount_;
-        for (int i = 0; i < n; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b)
-                continue;
-            const int writeIdx = 1 - b->renderIdx;
-            b->renderPos[writeIdx] = b->position;
-            b->renderRot[writeIdx] = b->orientation;
+            detail::os::waitNotify();
             __sync_synchronize();
-            b->renderIdx = writeIdx;
-        }
-    }
-
-    void PhysicsWorld::applyKinematicTargets()
-    {
-        const int n = bodyCount_;
-        const float invDt = (fixedTimeStep > 0.0f) ? (1.0f / fixedTimeStep) : 0.0f;
-
-        for (int i = 0; i < n; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b || !b->isKinematic)
+            const int n = w->pending_;
+            if (!n)
                 continue;
-
-            const Vector3 oldPos = b->position;
-            const Quaternion oldRot = b->orientation;
-
-            b->position = b->kinematicTargetPos;
-            b->orientation = b->kinematicTargetRot;
-
-            const Vector3 delta = b->position - oldPos;
-            b->velocity = delta * invDt;
-
-            const float kMaxKinematicVel = 8.0f;
-            float velLenSq = b->velocity.lengthSquared();
-            if (velLenSq > kMaxKinematicVel * kMaxKinematicVel)
-            {
-                float invLen = kMaxKinematicVel * FastMath::fastInvSqrt(velLenSq);
-                b->velocity = b->velocity * invLen;
-            }
-
-            const Quaternion invOld = oldRot.conjugate();
-            Quaternion qDelta = b->orientation * invOld;
-
-            if (qDelta.w < 0.0f)
-            {
-                qDelta.x = -qDelta.x;
-                qDelta.y = -qDelta.y;
-                qDelta.z = -qDelta.z;
-                qDelta.w = -qDelta.w;
-            }
-
-            const float wClamped = (qDelta.w > 1.0f) ? 1.0f : (qDelta.w < -1.0f ? -1.0f : qDelta.w);
-            const float halfAngle = acosf(wClamped);
-            const float sinHalf = sinf(halfAngle);
-            if (sinHalf > 1e-6f && invDt > 0.0f)
-            {
-                const float angle = 2.0f * halfAngle;
-                const float invSinHalf = 1.0f / sinHalf;
-                b->angularVelocity = Vector3(
-                    qDelta.x * invSinHalf * angle * invDt,
-                    qDelta.y * invSinHalf * angle * invDt,
-                    qDelta.z * invSinHalf * angle * invDt);
-            }
-            else
-            {
-                b->angularVelocity = Vector3(0.0f, 0.0f, 0.0f);
-            }
-
-            b->updateBoundsFromTransform();
-
-            const AABB &kinBounds = b->bounds;
-            for (int j = 0; j < n; ++j)
-            {
-                if (j == i)
-                    continue;
-                RigidBody *other = bodies_[j];
-                if (!other || other->isStatic || other->isKinematic)
-                    continue;
-                if (!other->isSleeping)
-                    continue;
-                if (kinBounds.intersects(other->bounds))
-                    other->wakeUp();
-            }
-        }
-    }
-
-    bool PhysicsWorld::addBody(RigidBody *body)
-    {
-        if (!body)
-        {
-            LOGE(::pip3D::Debug::LOG_MODULE_PHYSICS,
-                 "PhysicsWorld::addBody called with null body");
-            return false;
-        }
-        if (bodyCount_ >= kMaxBodies)
-        {
-            LOGW(::pip3D::Debug::LOG_MODULE_PHYSICS,
-                 "PhysicsWorld::addBody: kMaxBodies (%d) reached, body dropped",
-                 kMaxBodies);
-            return false;
-        }
-        bodies_[bodyCount_++] = body;
-        return true;
-    }
-
-    void PhysicsWorld::removeBody(RigidBody *body)
-    {
-        if (!body)
-            return;
-
-        manifoldPool_.removeBody(body);
-        for (int i = constraintCount_ - 1; i >= 0; --i)
-        {
-            Constraint *constraint = constraints_[i];
-            if (constraint && (constraint->a == body || constraint->b == body))
-                constraints_[i] = constraints_[--constraintCount_];
-        }
-        for (int i = 0; i < bodyCount_; ++i)
-        {
-            if (bodies_[i] == body)
-            {
-                bodies_[i] = bodies_[--bodyCount_];
-                return;
-            }
-        }
-        LOGW(::pip3D::Debug::LOG_MODULE_PHYSICS,
-             "PhysicsWorld::removeBody: body %p not registered", (void *)body);
-    }
-
-    bool PhysicsWorld::addConstraint(Constraint *c)
-    {
-        if (!c)
-            return false;
-        if (constraintCount_ >= kMaxConstraints)
-            return false;
-        constraints_[constraintCount_++] = c;
-        return true;
-    }
-
-    void PhysicsWorld::removeConstraint(Constraint *c)
-    {
-        if (!c)
-            return;
-        for (int i = 0; i < constraintCount_; ++i)
-        {
-            if (constraints_[i] == c)
-            {
-                constraints_[i] = constraints_[--constraintCount_];
-                return;
-            }
-        }
-    }
-
-    void PhysicsWorld::addBuoyancyZone(const BuoyancyZone &zone)
-    {
-        if (waterZoneCount_ >= kMaxWaterZones)
-            return;
-        waterZones_[waterZoneCount_++] = zone;
-    }
-
-    static void sanitizeBody(RigidBody *b) noexcept
-    {
-        if (!b || !b->isNan())
-            return;
-
-        Vector3 fallback(0.0f, 3.0f, 0.0f);
-        if (b->position.x == b->position.x && b->position.y == b->position.y && b->position.z == b->position.z)
-        {
-            fallback = b->position;
-            if (fallback.y < 1.0f)
-                fallback.y = 3.0f;
-        }
-        b->sanitize(fallback);
-    }
-
-    static int calculateCcdSubsteps(RigidBody *const *bodies, int bodyCount,
-                                    float deltaTime) noexcept
-    {
-        float maxTravel = 0.0f;
-        float minDynamicRadius = FLT_MAX;
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            const RigidBody *body = bodies[i];
-            if (!body || body->isStatic || body->isKinematic || body->isSleeping ||
-                body->invMass <= 0.0f)
-                continue;
-
-            const float travel = sqrtf(body->velocity.lengthSquared()) * deltaTime;
-            if (travel > maxTravel)
-                maxTravel = travel;
-
-            const float sx = fabsf(body->size.x);
-            const float sy = fabsf(body->size.y);
-            const float sz = fabsf(body->size.z);
-            float radius = sx < sy ? sx : sy;
-            if (sz < radius)
-                radius = sz;
-            radius *= 0.5f;
-            if (body->shape == BODY_SHAPE_SPHERE || body->shape == BODY_SHAPE_CAPSULE)
-                radius = body->radius;
-            if (radius > 1e-4f && radius < minDynamicRadius)
-                minDynamicRadius = radius;
-        }
-
-        if (maxTravel <= 0.0f || minDynamicRadius == FLT_MAX)
-            return 1;
-
-        const float maxSafeTravel = minDynamicRadius * 0.5f;
-        int substeps = static_cast<int>(ceilf(maxTravel / maxSafeTravel));
-        if (substeps < 1)
-            substeps = 1;
-        if (substeps > PhysicsConfig::MAX_SUBSTEPS)
-            substeps = PhysicsConfig::MAX_SUBSTEPS;
-        return substeps;
-    }
-
-    void PhysicsWorld::preStepJoints(float deltaTime)
-    {
-        for (int i = 0; i < constraintCount_; ++i)
-        {
-            Constraint *c = constraints_[i];
-            if (c)
-                c->preStep(deltaTime);
-        }
-    }
-
-    void PhysicsWorld::solveJoints(float deltaTime)
-    {
-        for (int i = 0; i < constraintCount_; ++i)
-        {
-            Constraint *c = constraints_[i];
-            if (c)
-                c->solve(deltaTime);
-        }
-    }
-
-    void PhysicsWorld::stepInternal(float deltaTime)
-    {
-        const int bodyCount = bodyCount_;
-        const float gravityMag = gravityMag_;
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b)
-                continue;
-
-            sanitizeBody(b);
-            b->beginStep();
-
-            if (!b->isStatic && !b->isKinematic && !b->isSleeping && b->invMass > 0.0f)
-            {
-                b->acceleration += gravity * b->gravityScale;
-            }
-        }
-
-        if (waterZoneCount_ > 0)
-        {
-            const float effectiveGravity = (gravityMag > 0.0f) ? gravityMag : 9.81f;
-            applyBuoyancy(bodies_, bodyCount,
-                          waterZones_, waterZoneCount_,
-                          effectiveGravity, deltaTime);
-        }
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b || b->isStatic || b->isSleeping || b->isKinematic)
-                continue;
-
-            b->velocity += b->acceleration * deltaTime;
-            b->angularVelocity += b->angularAcceleration * deltaTime;
-
-            float linFactor = 1.0f - b->linearDamping * deltaTime;
-            float angFactor = 1.0f - b->angularDamping * deltaTime;
-            if (linFactor < 0.0f)
-                linFactor = 0.0f;
-            if (angFactor < 0.0f)
-                angFactor = 0.0f;
-            b->velocity *= linFactor;
-            b->angularVelocity *= angFactor;
-
-            float vLenSq = b->velocity.lengthSquared();
-            if (vLenSq > PhysicsConfig::MAX_LINEAR_VELOCITY * PhysicsConfig::MAX_LINEAR_VELOCITY)
-            {
-                b->velocity *= PhysicsConfig::MAX_LINEAR_VELOCITY * FastMath::fastInvSqrt(vLenSq);
-            }
-            float angLenSq = b->angularVelocity.lengthSquared();
-            if (angLenSq > PhysicsConfig::MAX_ANGULAR_VELOCITY * PhysicsConfig::MAX_ANGULAR_VELOCITY)
-            {
-                b->angularVelocity *= PhysicsConfig::MAX_ANGULAR_VELOCITY * FastMath::fastInvSqrt(angLenSq);
-            }
-        }
-
-        for (int mi = 0; mi < ManifoldPool::kMaxManifolds; ++mi)
-        {
-            if (!manifoldPool_.isActive(mi))
-                continue;
-            ContactManifold &m = manifoldPool_.getManifold(mi);
-            if (m.bodyA && m.bodyB)
-            {
-                manifoldPool_.refreshManifold(m);
-            }
-        }
-
-        contactCount_ = 0;
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *a = bodies_[i];
-            if (!a)
-                continue;
-            for (int j = i + 1; j < bodyCount; ++j)
-            {
-                RigidBody *b = bodies_[j];
-                if (!b)
-                    continue;
-
-                const bool aActive = !a->isStatic && !a->isSleeping;
-                const bool bActive = !b->isStatic && !b->isSleeping;
-                if (!aActive && !bActive)
-                    continue;
-                if (a->isStatic && b->isStatic)
-                    continue;
-                if (a->isKinematic && b->isKinematic)
-                    continue;
-
-                ContactManifold fresh = pip3D::detectCollision(a, b, deltaTime);
-
-                if (fresh.hasCollision && (fresh.bodyA != a || fresh.bodyB != b))
-                    fresh.hasCollision = false;
-
-                if (!fresh.hasCollision || fresh.contactCount <= 0)
-                    continue;
-
-                if (fresh.contactCount > PhysicsConfig::MAX_CONTACT_POINTS)
-                    fresh.contactCount = PhysicsConfig::MAX_CONTACT_POINTS;
-
-                ContactManifold *pm = manifoldPool_.findOrCreate(a, b);
-                if (!pm)
-                    continue;
-
-                manifoldPool_.mergeContacts(*pm, fresh);
-
-                if (pm->contactCount <= 0)
-                    continue;
-
-                pm->bodyAIndex = (uint8_t)i;
-                pm->bodyBIndex = (uint8_t)j;
-                pm->hasRealContact = false;
-                for (int k = 0; k < pm->contactCount; ++k)
-                {
-                    if (pm->contacts[k].penetration > 0.0f)
-                    {
-                        pm->hasRealContact = true;
-                        break;
-                    }
-                }
-
-                {
-                    float maxPen = 0.0f;
-                    for (int k = 0; k < pm->contactCount; ++k)
-                        if (pm->contacts[k].penetration > maxPen)
-                            maxPen = pm->contacts[k].penetration;
-
-                    const float kDeepThreshold = 0.3f;
-                    if (maxPen > kDeepThreshold &&
-                        !a->isStatic && !b->isStatic &&
-                        !a->isKinematic && !b->isKinematic)
-                    {
-                        const float invMassA = a->invMass;
-                        const float invMassB = b->invMass;
-                        const float invMassSum = invMassA + invMassB;
-                        if (invMassSum > 0.0f)
-                        {
-                            float sepDist = (maxPen - kDeepThreshold) * 0.5f;
-                            if (sepDist > 0.3f)
-                                sepDist = 0.3f;
-
-                            const Vector3 sep = pm->normal * sepDist;
-                            const float aFactor = invMassA / invMassSum;
-                            const float bFactor = invMassB / invMassSum;
-
-                            a->position -= sep * aFactor;
-                            a->velocity = a->velocity * 0.5f;
-                            a->angularVelocity = a->angularVelocity * 0.5f;
-                            a->updateBoundsFromTransform();
-
-                            b->position += sep * bFactor;
-                            b->velocity = b->velocity * 0.5f;
-                            b->angularVelocity = b->angularVelocity * 0.5f;
-                            b->updateBoundsFromTransform();
-
-                            for (int k = 0; k < pm->contactCount; ++k)
-                            {
-                                if (pm->contacts[k].penetration > kDeepThreshold * 0.5f)
-                                    pm->contacts[k].penetration = kDeepThreshold * 0.5f;
-                            }
-                        }
-                    }
-                }
-
-                maybeWake(*pm);
-
-                if (contactCount_ < kMaxContacts)
-                {
-                    activeContacts_[contactCount_++] = pm;
-                }
-            }
-        }
-
-        const bool hasStatic = true;
-        const float hertz = hasStatic ? PhysicsConfig::STATIC_CONTACT_HERTZ
-                                      : PhysicsConfig::CONTACT_HERTZ;
-        const SoftConstraint soft = makeSoftConstraint(
-            hertz, PhysicsConfig::CONTACT_DAMPING_RATIO, deltaTime);
-
-        preStepJoints(deltaTime);
-
-        for (int c = 0; c < contactCount_; ++c)
-        {
-            solver.preStep(*activeContacts_[c], deltaTime, soft);
-        }
-
-        for (int c = 0; c < contactCount_; ++c)
-        {
-            ContactManifold &info = *activeContacts_[c];
-            RigidBody *a = info.bodyA;
-            RigidBody *b = info.bodyB;
-            if (!a || !b)
-                continue;
-            if (a->isTrigger || b->isTrigger)
-                continue;
-
-            const bool aImmovable = a->isStatic || a->isKinematic || a->isSleeping;
-            const bool bImmovable = b->isStatic || b->isKinematic || b->isSleeping;
-            if (aImmovable && bImmovable)
-                continue;
-
-            const float invMassA = a->invMass;
-            const float invMassB = b->invMass;
-            const Vector3 n = info.normal;
-
-            Vector3 t1, t2;
-            Resolver::buildTangentBasis(n, t1, t2);
-
-            for (int j = 0; j < info.contactCount; ++j)
-            {
-                Contact &c2 = info.contacts[j];
-                const Vector3 impulse = n * c2.accumulatedImpulse +
-                                        t1 * c2.tangentImpulse1 +
-                                        t2 * c2.tangentImpulse2;
-                if (impulse.lengthSquared() <= 1e-12f)
-                    continue;
-
-                const Vector3 rA = c2.pos - a->position;
-                const Vector3 rB = c2.pos - b->position;
-
-                if (!aImmovable && invMassA > 0.0f)
-                {
-                    a->velocity -= impulse * invMassA;
-                    a->angularVelocity -= a->mulWorldInvInertia(rA.cross(impulse));
-                }
-                if (!bImmovable && invMassB > 0.0f)
-                {
-                    b->velocity += impulse * invMassB;
-                    b->angularVelocity += b->mulWorldInvInertia(rB.cross(impulse));
-                }
-            }
-        }
-
-        for (int iter = 0; iter < PhysicsConfig::SOLVER_ITERATIONS; ++iter)
-        {
-            for (int c = 0; c < contactCount_; ++c)
-                solver.solve(*activeContacts_[c], deltaTime, true);
-            solveJoints(deltaTime);
-        }
-
-        constexpr float kPositionBaumgarte = 0.20f;
-        constexpr float kMaxPositionCorrection = 0.20f;
-        for (int iter = 0; iter < PhysicsConfig::RELAX_ITERATIONS; ++iter)
-        {
-            for (int c = 0; c < contactCount_; ++c)
-            {
-                ContactManifold &info = *activeContacts_[c];
-                RigidBody *a = info.bodyA;
-                RigidBody *b = info.bodyB;
-                if (!a || !b || a->isTrigger || b->isTrigger)
-                    continue;
-
-                const bool aImmovable = a->isStatic || a->isKinematic || a->isSleeping;
-                const bool bImmovable = b->isStatic || b->isKinematic || b->isSleeping;
-                const float invMassA = aImmovable ? 0.0f : a->invMass;
-                const float invMassB = bImmovable ? 0.0f : b->invMass;
-                if (invMassA + invMassB <= 0.0f)
-                    continue;
-
-                const Vector3 n = info.normal;
-                for (int ci = 0; ci < info.contactCount; ++ci)
-                {
-                    Contact &ct = info.contacts[ci];
-                    const Vector3 pointA = a->position + a->orientation.rotate(ct.localPointA);
-                    const Vector3 pointB = b->position + b->orientation.rotate(ct.localPointB);
-                    const Vector3 rA = pointA - a->position;
-                    const Vector3 rB = pointB - b->position;
-
-                    float separation = (pointB - pointA).dot(n);
-                    float error = separation + PhysicsConfig::POSITION_SLOP;
-                    if (error >= 0.0f)
-                        continue;
-                    if (error < -kMaxPositionCorrection)
-                        error = -kMaxPositionCorrection;
-
-                    const float normalMass = Resolver::effectiveMass(
-                        a, b, rA, rB, n, invMassA, invMassB);
-                    if (normalMass <= 0.0f)
-                        continue;
-
-                    const Vector3 pseudoVA = a->posCorrectionVelocity +
-                                             a->posCorrectionAngular.cross(rA);
-                    const Vector3 pseudoVB = b->posCorrectionVelocity +
-                                             b->posCorrectionAngular.cross(rB);
-                    const float pseudoVn = (pseudoVB - pseudoVA).dot(n);
-                    float impulseMag = -normalMass *
-                                       (pseudoVn + (kPositionBaumgarte / deltaTime) * error);
-                    if (impulseMag <= 0.0f)
-                        continue;
-
-                    const Vector3 impulse = n * impulseMag;
-                    if (!aImmovable)
-                    {
-                        a->posCorrectionVelocity -= impulse * invMassA;
-                        a->posCorrectionAngular -=
-                            a->mulWorldInvInertia(rA.cross(impulse));
-                    }
-                    if (!bImmovable)
-                    {
-                        b->posCorrectionVelocity += impulse * invMassB;
-                        b->posCorrectionAngular +=
-                            b->mulWorldInvInertia(rB.cross(impulse));
-                    }
-                }
-            }
-        }
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (b)
-                b->integratePseudoVelocity(deltaTime);
-        }
-
-        for (int iter = 0; iter < PhysicsConfig::RELAX_ITERATIONS; ++iter)
-        {
-            for (int c = 0; c < contactCount_; ++c)
-                solver.solve(*activeContacts_[c], deltaTime, false);
-        }
-
-        applyRestingVelocityZeroing();
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b || b->isStatic || b->isSleeping || b->isKinematic)
-                continue;
-
-            b->position += b->velocity * deltaTime;
-
-            float angLenSq = b->angularVelocity.lengthSquared();
-            if (angLenSq > 1e-8f)
-            {
-                const float halfDt = 0.5f * deltaTime;
-                const Quaternion omega(
-                    b->angularVelocity.x * halfDt,
-                    b->angularVelocity.y * halfDt,
-                    b->angularVelocity.z * halfDt,
-                    0.0f);
-                const Quaternion deltaQ = omega * b->orientation;
-                b->orientation.x += deltaQ.x;
-                b->orientation.y += deltaQ.y;
-                b->orientation.z += deltaQ.z;
-                b->orientation.w += deltaQ.w;
-                b->orientation.normalize();
-                b->updateWorldInvInertia();
-            }
-
-            b->updateBoundsFromTransform();
-        }
-
-        updateSleepAndSettle(deltaTime);
-
-        manifoldPool_.pruneEmpty();
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b)
-                continue;
-            sanitizeBody(b);
-        }
-    }
-
-    float PhysicsWorld::getInterpolationAlpha() const
-    {
-        if (fixedTimeStep <= 0.0f)
-            return 0.0f;
-        float a = pendingFrameDelta_ / fixedTimeStep;
-        if (a < 0.0f)
-            a = 0.0f;
-        if (a > 1.0f)
-            a = 1.0f;
-        return a;
-    }
-
-    void PhysicsWorld::interpolateTransforms(float alpha)
-    {
-        (void)alpha;
-    }
-
-    void PhysicsWorld::updateFixed(float frameDelta)
-    {
-        const float maxAccum = fixedTimeStep * static_cast<float>(PhysicsConfig::MAX_SUBSTEPS);
-        float newPending = pendingFrameDelta_ + frameDelta;
-        if (newPending > maxAccum)
-            newPending = maxAccum;
-        pendingFrameDelta_ = newPending;
-        __sync_synchronize();
-
+            w->runSteps(n);
+            __sync_synchronize();
+            w->pending_ = 0;
 #if PIP3D_TARGET_ESP32
-        if (physicsTask_)
+            __sync_fetch_and_sub(&g_physicsBusy, 1);
+#endif
+        }
+    }
+
+    void PhysicsWorld::runSteps(int n)
+    {
+        const uint64_t t0 = static_cast<uint64_t>(getSystemMicros());
+        for (int i = 0; i < n; ++i)
+            step();
+        for (int i = 0; i < sapCount_; ++i)
         {
-            xTaskNotifyGive(physicsTask_);
-            return;
+            Body &b = *slots_[sap_[i]];
+            b.force_ = Vector3();
+            b.torque_ = Vector3();
+            if (b.flags_ & Body::kTarget)
+            {
+                b.flags_ &= ~Body::kTarget;
+                b.c_ = b.target_;
+                b.q_ = b.targetQ_;
+                b.v_ = Vector3();
+                b.w_ = Vector3();
+            }
+        }
+        stats_.stepUs = static_cast<uint32_t>((static_cast<uint64_t>(getSystemMicros()) - t0) / n);
+        stats_.collideUs = collideUs_ / n;
+        stats_.solveUs = solveUs_ / n;
+        collideUs_ = solveUs_ = 0;
+        stats_.steps = static_cast<uint16_t>(n);
+    }
+
+    void Body::pose(Vector3 &position, Quaternion &rotation) const
+    {
+        PIP3D_PHYS_SYNC();
+        const float a = world_ ? world_->acc_ / world_->h_ : 1.0f;
+        const Vector3 c = pc_ + (c_ - pc_) * a;
+        rotation = nlerp(pq_, q_, a);
+        position = c - rotation.rotate(comOffset());
+    }
+
+    void PhysicsWorld::syncMeshes()
+    {
+        for (int i = 0; i < sapCount_; ++i)
+        {
+            Body &b = *slots_[sap_[i]];
+            if (!(b.mesh_ || b.look_) || !(Phys::moving(b) || (b.flags_ & Body::kTouched)))
+                continue;
+            b.flags_ &= ~Body::kTouched;
+            Vector3 p;
+            Quaternion q;
+            b.pose(p, q);
+            if (b.mesh_)
+            {
+                b.mesh_->setPosition(p);
+                b.mesh_->setRotation(q);
+            }
+            if (b.look_)
+            {
+                b.look_->position = p;
+                b.look_->rotation = q;
+            }
+        }
+        for (Rope *r = ropes_; r; r = r->next_)
+            r->place();
+    }
+
+    void PhysicsWorld::dispatch()
+    {
+        if (onHit_)
+            for (int i = 0; i < hitCount_; ++i)
+                onHit_(hits_[i]);
+        if (onTrigger_)
+            for (int i = 0; i < trigCount_; ++i)
+                onTrigger_(trigs_[i].trigger, trigs_[i].other, trigs_[i].enter);
+        hitCount_ = trigCount_ = 0;
+    }
+
+    bool PhysicsWorld::moreContacts()
+    {
+        const int cap = manCap_ + Phys::kBlock;
+        Manifold *blk = cap <= 0x7FF0 ? static_cast<Manifold *>(memAlloc(sizeof(Manifold) * Phys::kBlock, 4)) : nullptr;
+        if (!blk || !regrow(blocks_, manCap_ / Phys::kBlock, cap / Phys::kBlock) || !regrow(free_, freeCount_, cap))
+        {
+            memFree(blk);
+            if (!(warned_ & 1))
+                LOGW(::pip3D::LOG_MODULE_PHYSICS, "PhysicsWorld: out of memory for contacts (%d pairs)", int(manCap_));
+            warned_ |= 1;
+            return false;
+        }
+        blocks_[manCap_ / Phys::kBlock] = blk;
+        for (int k = cap - 1; k >= manCap_; --k)
+            free_[freeCount_++] = static_cast<uint16_t>(k);
+        manCap_ = static_cast<uint16_t>(cap);
+        return true;
+    }
+
+    void PhysicsWorld::reserve(int pairs)
+    {
+        while (manCap_ < pairs && moreContacts())
+        {
+        }
+        const int keys = pairs * 2 + 24;
+        if (pairCap_ < keys)
+        {
+            int cap = pairCap_ ? pairCap_ : 32;
+            while (cap < keys)
+                cap *= 2;
+            if (regrow(keys_[cur_], pairCount_, cap) && regrow(keys_[cur_ ^ 1], 0, cap) && regrow(pairSlot_[cur_], pairCount_, cap) &&
+                regrow(pairSlot_[cur_ ^ 1], 0, cap))
+                pairCap_ = static_cast<uint16_t>(cap);
+        }
+#if PIP3D_TARGET_ESP32
+        if (!taskTried_)
+        {
+            taskTried_ = true;
+            task_.start(&PhysicsWorld::taskEntry, this, "Pip3DPhys", 9216, 6, 0);
         }
 #endif
-        int steps = 0;
-        while (pendingFrameDelta_ >= fixedTimeStep &&
-               steps < PhysicsConfig::MAX_SUBSTEPS)
-        {
-            processPendingCommands();
-            applyKinematicTargets();
-            runStepJob(fixedTimeStep);
-            pendingFrameDelta_ -= fixedTimeStep;
-            ++steps;
-        }
-        if (steps > 0)
-            snapshotRenderTransforms();
     }
 
-    void PhysicsWorld::runStepJob(float deltaTime)
+    void PhysicsWorld::draw() const
     {
-        if (deltaTime <= 0.0f)
-            return;
-
-        const int substeps = calculateCcdSubsteps(bodies_, bodyCount_, deltaTime);
-        const float substepDelta = deltaTime / static_cast<float>(substeps);
-        for (int step = 0; step < substeps; ++step)
-            stepInternal(substepDelta);
-    }
-
-    void PhysicsWorld::maybeWake(ContactManifold &info)
-    {
-        RigidBody *a = info.bodyA;
-        RigidBody *b = info.bodyB;
-        if (!a || !b)
-            return;
-        if (!a->isSleeping && !b->isSleeping)
-            return;
-
-        Vector3 vRel = b->velocity - a->velocity;
-        float vRelSq = vRel.lengthSquared();
-        if (vRelSq <= PhysicsConfig::WAKE_LINEAR_THRESHOLD_SQ)
-            return;
-
-        if (a->isSleeping)
-            a->wakeUp();
-        if (b->isSleeping)
-            b->wakeUp();
-    }
-
-    void PhysicsWorld::applyRestingVelocityZeroing()
-    {
-        if (contactCount_ == 0)
-            return;
-
-        const int bodyCount = bodyCount_;
-        const int contactCount = contactCount_;
-
-        for (int i = 0; i < bodyCount; ++i)
+#if PIP3D_ENABLE_GIZMOS
+        join();
+        for (int i = 0; i < sapCount_; ++i)
         {
-            RigidBody *b = bodies_[i];
-            if (!b || b->isStatic || b->isKinematic || b->isSleeping)
-                continue;
-
-            Vector3 normals[16];
-            int normalCount = 0;
-
-            for (int c = 0; c < contactCount && normalCount < 16; ++c)
+            const Body &b = *slots_[sap_[i]];
+            const uint16_t col = b.type_ == BodyType::Static      ? RED
+                                 : b.type_ == BodyType::Kinematic ? YELLOW
+                                 : (b.flags_ & Body::kAsleep)     ? GRAY
+                                                                  : GREEN;
+            if (b.shape_ == Shape::Sphere)
+                DBG_SPHERE(b.c_, b.radius_, col, DEBUG_CATEGORY_PHYSICS);
+            else if (b.shape_ == Shape::Capsule)
             {
-                const ContactManifold *info = activeContacts_[c];
-                if (!info || !info->hasRealContact)
-                    continue;
-
-                if (info->bodyAIndex == i)
-                {
-                    normals[normalCount++] = info->normal * -1.0f;
-                }
-                else if (info->bodyBIndex == i)
-                {
-                    normals[normalCount++] = info->normal;
-                }
+                const Vector3 ax = b.q_.rotate(Vector3(0.0f, b.half_.y - b.radius_, 0.0f));
+                DBG_CAPSULE(b.c_ - ax, b.c_ + ax, b.radius_, col, DEBUG_CATEGORY_PHYSICS);
             }
-            if (normalCount == 0)
-                continue;
-
-            float v2 = b->velocity.lengthSquared();
-            float w2 = b->angularVelocity.lengthSquared();
-
-            if (v2 < PhysicsConfig::RESTING_LINEAR_ZERO_SQ * 4.0f)
-            {
-                for (int n = 0; n < normalCount; ++n)
-                {
-                    float vn = b->velocity.dot(normals[n]);
-                    if (vn < 0.0f && vn * vn < PhysicsConfig::RESTING_LINEAR_ZERO_SQ)
-                        b->velocity -= normals[n] * vn;
-                }
-            }
-
-            bool gravityDrivesAlongContact = false;
-            const float gravitySq = gravity.lengthSquared();
-            for (int n = 0; n < normalCount; ++n)
-            {
-                const Vector3 tangentGravity = gravity - normals[n] * gravity.dot(normals[n]);
-                if (tangentGravity.lengthSquared() > gravitySq * 0.0025f)
-                {
-                    gravityDrivesAlongContact = true;
-                    break;
-                }
-            }
-
-            if (!gravityDrivesAlongContact && w2 < PhysicsConfig::RESTING_ANGULAR_ZERO_SQ)
-                b->angularVelocity = Vector3(0, 0, 0);
-        }
-    }
-
-    void PhysicsWorld::updateSleepAndSettle(float deltaTime)
-    {
-        const int bodyCount = bodyCount_;
-        const int contactCount = contactCount_;
-        const float kSleepPenLimit = 0.08f;
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            sleepSupported_[i] = false;
-            sleepDeepPen_[i] = false;
-            sleepGravityDriven_[i] = false;
-        }
-
-        const float gravitySq = gravity.lengthSquared();
-        auto markGravityDriven = [&](int bodyIndex, const Vector3 &supportNormal) noexcept
-        {
-            if (bodyIndex < 0 || bodyIndex >= bodyCount || gravitySq <= 1e-12f)
-                return;
-            const Vector3 tangentGravity = gravity - supportNormal * gravity.dot(supportNormal);
-            if (tangentGravity.lengthSquared() > gravitySq * 0.0025f)
-                sleepGravityDriven_[bodyIndex] = true;
-        };
-
-        for (int c = 0; c < contactCount; ++c)
-        {
-            const ContactManifold *info = activeContacts_[c];
-            if (!info || !info->hasRealContact)
-                continue;
-
-            float maxPen = 0.0f;
-            for (int k = 0; k < info->contactCount; ++k)
-                if (info->contacts[k].penetration > maxPen)
-                    maxPen = info->contacts[k].penetration;
-
-            RigidBody *a = info->bodyA;
-            RigidBody *b = info->bodyB;
-            const int ia = info->bodyAIndex;
-            const int ib = info->bodyBIndex;
-
-            if (b && (b->isStatic || b->isSleeping) && ia < bodyCount)
-            {
-                sleepSupported_[ia] = true;
-                markGravityDriven(ia, -info->normal);
-            }
-            if (a && (a->isStatic || a->isSleeping) && ib < bodyCount)
-            {
-                sleepSupported_[ib] = true;
-                markGravityDriven(ib, info->normal);
-            }
-
-            if (maxPen > kSleepPenLimit)
-            {
-                if (ia < bodyCount)
-                    sleepDeepPen_[ia] = true;
-                if (ib < bodyCount)
-                    sleepDeepPen_[ib] = true;
-            }
-        }
-
-        for (int i = 0; i < bodyCount; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (b->isStatic || b->isKinematic || !b->canSleep)
-                continue;
-
-            float v2 = b->velocity.lengthSquared();
-            float w2 = b->angularVelocity.lengthSquared();
-
-            if (sleepSupported_[i] && !sleepGravityDriven_[i])
-            {
-                if (v2 < 0.0025f)
-                {
-                    b->velocity = Vector3(0.0f, 0.0f, 0.0f);
-                    v2 = 0.0f;
-                }
-                if (w2 < 0.0025f)
-                {
-                    b->angularVelocity = Vector3(0.0f, 0.0f, 0.0f);
-                    w2 = 0.0f;
-                }
-            }
-
-            if (v2 > PhysicsConfig::SLEEP_LINEAR_THRESHOLD_SQ ||
-                w2 > PhysicsConfig::SLEEP_ANGULAR_THRESHOLD_SQ)
-            {
-                b->sleepTimer = 0.0f;
-                b->isSleeping = false;
-                continue;
-            }
-
-            if (v2 < PhysicsConfig::SLEEP_LINEAR_THRESHOLD_SQ &&
-                w2 < PhysicsConfig::SLEEP_ANGULAR_THRESHOLD_SQ)
-            {
-                if (sleepGravityDriven_[i])
-                {
-                    b->sleepTimer = 0.0f;
-                    b->isSleeping = false;
-                    continue;
-                }
-                if (!sleepSupported_[i])
-                {
-                    b->sleepTimer = 0.0f;
-                    if (b->isSleeping)
-                        b->wakeUp();
-                    continue;
-                }
-                if (sleepDeepPen_[i])
-                {
-                    b->sleepTimer = 0.0f;
-                    continue;
-                }
-
-                b->sleepTimer += deltaTime;
-                if (b->sleepTimer > PhysicsConfig::SLEEP_TIME)
-                {
-                    b->isSleeping = true;
-                    b->velocity = Vector3(0, 0, 0);
-                    b->angularVelocity = Vector3(0, 0, 0);
-                    b->acceleration = Vector3(0, 0, 0);
-                }
-            }
-        }
-    }
-
-    void PhysicsWorld::debugDraw()
-    {
-        for (int i = 0; i < bodyCount_; ++i)
-        {
-            RigidBody *b = bodies_[i];
-            if (!b)
-                continue;
-
-            const Vector3 pos = b->isKinematic ? b->kinematicTargetPos : b->getRenderPos();
-            const Quaternion rot = b->isKinematic ? b->kinematicTargetRot : b->getRenderRot();
-
-            uint16_t shapeColor = Color::GREEN;
-            if (b->isStatic)
-                shapeColor = Color::RED;
-            else if (b->isKinematic)
-                shapeColor = Color::YELLOW;
-            else if (b->isSleeping)
-                shapeColor = Color::GRAY;
-
-            if (b->isStatic)
-            {
-                const uint16_t aabbColor = Color::rgb(80, 40, 40);
-                DBG_AABB(b->bounds, aabbColor, ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
-            }
-
-            if (b->shape == BODY_SHAPE_SPHERE)
-            {
-                DBG_SPHERE(pos, b->radius, shapeColor,
-                           ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
-            }
-            else if (b->shape == BODY_SHAPE_CAPSULE)
-            {
-                const float endOffset = b->capsuleHalfHeight + b->radius;
-                Vector3 axisY = rot.rotate(Vector3(0.0f, endOffset, 0.0f));
-                Vector3 p0 = pos - axisY;
-                Vector3 p1 = pos + axisY;
-                DBG_CAPSULE(p0, p1, b->radius, shapeColor,
-                            ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
-            }
-            else if (b->shape == BODY_SHAPE_CYLINDER || b->shape == BODY_SHAPE_CONVEX)
-            {
-                Vector3 wv[RigidBody::kMaxConvexVerts];
-                const int vc = b->convexCount;
-                for (int vi = 0; vi < vc; ++vi)
-                    wv[vi] = pos + rot.rotate(b->convexVerts[vi]);
-
-                static const Vector3 kDirs[14] = {
-                    Vector3(1, 0, 0), Vector3(-1, 0, 0),
-                    Vector3(0, 1, 0), Vector3(0, -1, 0),
-                    Vector3(0, 0, 1), Vector3(0, 0, -1),
-                    Vector3(0.57735f, 0.57735f, 0.57735f),
-                    Vector3(-0.57735f, 0.57735f, 0.57735f),
-                    Vector3(0.57735f, -0.57735f, 0.57735f),
-                    Vector3(-0.57735f, -0.57735f, 0.57735f),
-                    Vector3(0.57735f, 0.57735f, -0.57735f),
-                    Vector3(-0.57735f, 0.57735f, -0.57735f),
-                    Vector3(0.57735f, -0.57735f, -0.57735f),
-                    Vector3(-0.57735f, -0.57735f, -0.57735f)};
-
-                for (int d = 0; d < 14; ++d)
-                {
-                    float bestDot0 = -FLT_MAX;
-                    float bestDot1 = -FLT_MAX;
-                    int bestIdx0 = 0;
-                    int bestIdx1 = 0;
-                    for (int vi = 0; vi < vc; ++vi)
-                    {
-                        const float dot = wv[vi].dot(kDirs[d]);
-                        if (dot > bestDot0)
-                        {
-                            bestDot1 = bestDot0;
-                            bestIdx1 = bestIdx0;
-                            bestDot0 = dot;
-                            bestIdx0 = vi;
-                        }
-                        else if (dot > bestDot1)
-                        {
-                            bestDot1 = dot;
-                            bestIdx1 = vi;
-                        }
-                    }
-                    if (bestIdx0 != bestIdx1)
-                    {
-                        DBG_LINE(wv[bestIdx0], wv[bestIdx1], shapeColor,
-                                 ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
-                    }
-                }
-            }
+            else if (b.shape_ == Shape::Box)
+                DBG_OBB(b.c_, b.half_, b.q_, col, DEBUG_CATEGORY_PHYSICS);
             else
             {
-                DBG_OBB(pos, b->size * 0.5f, rot, shapeColor,
-                        ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
+                ShapeRef s;
+                s.set(b);
+                Poly p;
+                Phys::poly(s, p);
+                for (int e = 0; e < p.ne; ++e)
+                    DBG_LINE(b.c_ + b.q_.rotate(p.v[p.e[e].v0]), b.c_ + b.q_.rotate(p.v[p.e[e].v1]), col, DEBUG_CATEGORY_PHYSICS);
             }
         }
-
-        int contactMarkersDrawn = 0;
-        const int kMaxContactMarkers = 32;
-        for (int mi = 0; mi < ManifoldPool::kMaxManifolds && contactMarkersDrawn < kMaxContactMarkers; ++mi)
+        for (int i = 0; i < pairCount_; ++i)
         {
-            if (!manifoldPool_.isActive(mi))
-                continue;
-            const ContactManifold &info = manifoldPool_.getManifold(mi);
-            if (!info.hasCollision || info.contactCount <= 0)
-                continue;
-
-            Vector3 n = info.normal;
-            float nLenSq = n.lengthSquared();
-            if (nLenSq > 1e-8f)
-                n *= FastMath::fastInvSqrt(nLenSq);
-
-            for (int j = 0; j < info.contactCount && contactMarkersDrawn < kMaxContactMarkers; ++j)
+            const Manifold &m = Phys::man(*this, pairSlot_[cur_][i]);
+            for (int k = 0; k < m.count; ++k)
             {
-                const Contact &c = info.contacts[j];
-                if (c.penetration <= 0.0f)
-                    continue;
-                DBG_SPHERE(c.pos, 0.04f, Color::RED,
-                           ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
-                DBG_ARROW(c.pos, n, 0.12f, 0.025f, Color::YELLOW,
-                          ::pip3D::Debug::DEBUG_CATEGORY_PHYSICS);
-                ++contactMarkersDrawn;
+                const Vector3 p = slots_[m.a]->c_ + m.p[k].rA;
+                DBG_ARROW(p, m.n, 0.12f, 0.025f, YELLOW, DEBUG_CATEGORY_PHYSICS);
             }
         }
+        for (int i = 0; i < jointCount_; ++i)
+        {
+            const Joint &j = *joints_[i];
+            DBG_LINE(j.a_->c_, j.a_->c_ + j.a_->q_.rotate(j.la_), CYAN, DEBUG_CATEGORY_PHYSICS);
+            DBG_LINE(j.b_->c_, j.b_->c_ + j.b_->q_.rotate(j.lb_), CYAN, DEBUG_CATEGORY_PHYSICS);
+        }
+        for (const Rope *r = ropes_; r; r = r->next_)
+            for (int k = r->first_; k + 1 < r->n_; ++k)
+                DBG_LINE(r->x_[k], r->x_[k + 1], ORANGE, DEBUG_CATEGORY_PHYSICS);
+#endif
     }
-
 }

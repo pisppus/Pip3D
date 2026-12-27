@@ -1,43 +1,110 @@
 #include "Core/Jobs.hpp"
-#include "Debug/Logging.hpp"
 
-namespace pip3D
+#include "Core/Display.hpp"
+#include "Core/Os.hpp"
+#include "Core/Logging.hpp"
+#include "Core/Platform.hpp"
+
+namespace pip3D::detail
 {
-
 #if PIP3D_TARGET_ESP32
+    namespace
+    {
+        constexpr int MAX_JOBS = 16;
+        constexpr int JOB_MASK = MAX_JOBS - 1;
+        constexpr uint32_t STACK_SIZE = 3072;
+        constexpr int WORKER_PRIORITY = 7;
+        constexpr int WORKER_CORE = 0;
 
-    static constexpr int MAX_JOBS = 32;
-    static constexpr int JOB_MASK = MAX_JOBS - 1;
-    static constexpr uint32_t STACK_SIZE = 4096;
-    static constexpr UBaseType_t WORKER_PRIORITY = 7;
-    static constexpr BaseType_t WORKER_CORE = 0;
+        struct Job
+        {
+            JobFunc func;
+            void *userData;
+        };
 
-    static Job s_jobQueue[MAX_JOBS];
-    static volatile int s_head = 0;
-    static volatile int s_tail = 0;
+        Job s_jobQueue[MAX_JOBS];
+        volatile int s_head = 0;
+        volatile int s_tail = 0;
 
-    static TaskHandle_t s_workerTask = nullptr;
-    static SemaphoreHandle_t s_doneSemaphore = nullptr;
+        constexpr uint32_t HELPER_STACK_SIZE = 8192 + (SURFACE_WIDTH > 512 ? static_cast<uint32_t>(SURFACE_WIDTH - 512) * 6u : 0u);
+        constexpr int HELPER_PRIORITY = 6;
+
+        os::Task s_workerTask;
+        os::Task s_helperTask;
+        os::Semaphore s_doneSemaphore;
+
+        PIP3D_FORCE_INLINE void memFence() { __sync_synchronize(); }
+
+        enum : uint32_t
+        {
+            FORK_IDLE,
+            FORK_POSTED,
+            FORK_RUNNING,
+            FORK_CANCELLED,
+            FORK_DONE
+        };
+
+        struct Fork
+        {
+            void (*part)(void *, int);
+            void *userData;
+            volatile uint32_t state;
+        };
+
+        Fork s_fork = {nullptr, nullptr, FORK_IDLE};
+        volatile uint32_t s_helperAsleep = 0;
+        uint32_t s_spinCycles = 0;
+
+        constexpr uint32_t kSpinMicros = 2000;
+
+        void helperLoop(void *)
+        {
+            for (;;)
+            {
+                const uint32_t spinCycles = kSpinMicros * cpuMHz();
+                bool posted = false;
+                const uint32_t start = cpuCycles();
+                while (cpuCycles() - start < spinCycles)
+                {
+                    if (s_fork.state == FORK_POSTED)
+                    {
+                        posted = true;
+                        break;
+                    }
+                }
+                if (!posted)
+                {
+                    s_helperAsleep = 1;
+                    memFence();
+                    if (s_fork.state != FORK_POSTED)
+                        os::waitNotify();
+                    s_helperAsleep = 0;
+                }
+                if (!__sync_bool_compare_and_swap(&s_fork.state, FORK_POSTED, FORK_RUNNING))
+                    continue;
+                s_fork.part(s_fork.userData, 1);
+                memFence();
+                s_fork.state = FORK_DONE;
+            }
+        }
+    }
 
     volatile bool JobSystem::s_running = false;
-
-    PIP3D_FORCE_INLINE static void memFence() { __sync_synchronize(); }
-
     bool JobSystem::init()
     {
-#if CONFIG_FREERTOS_UNICORE
-        s_running = false;
-        LOGW(::pip3D::Debug::LOG_MODULE_CORE,
-             "JobSystem disabled: FreeRTOS unicore configuration");
-        return false;
-#else
+        if (os::kCores < 2)
+        {
+            s_running = false;
+            LOGW(::pip3D::LOG_MODULE_CORE,
+                 "JobSystem disabled: the system has one core");
+            return false;
+        }
         if (s_running)
             return true;
 
-        s_doneSemaphore = xSemaphoreCreateCounting(MAX_JOBS, 0);
-        if (!s_doneSemaphore)
+        if (!s_doneSemaphore.create(MAX_JOBS, 0))
         {
-            LOGE(::pip3D::Debug::LOG_MODULE_CORE,
+            LOGE(::pip3D::LOG_MODULE_CORE,
                  "JobSystem::init: done counting semaphore failed");
             return false;
         }
@@ -45,29 +112,19 @@ namespace pip3D
         s_head = 0;
         s_tail = 0;
 
-        const BaseType_t res = xTaskCreatePinnedToCore(
-            JobSystem::workerLoop,
-            "Pip3DJobWorker",
-            STACK_SIZE,
-            nullptr,
-            WORKER_PRIORITY,
-            &s_workerTask,
-            WORKER_CORE);
-
-        if (res != pdPASS)
+        if (!s_workerTask.start(workerLoop, nullptr, "Pip3DJobWorker", STACK_SIZE, WORKER_PRIORITY, WORKER_CORE))
         {
-            vSemaphoreDelete(s_doneSemaphore);
-            s_doneSemaphore = nullptr;
-            s_workerTask = nullptr;
-            LOGE(::pip3D::Debug::LOG_MODULE_CORE,
-                 "JobSystem::init: xTaskCreatePinnedToCore returned %d",
-                 (int)res);
+            s_doneSemaphore.destroy();
+            LOGE(::pip3D::LOG_MODULE_CORE, "JobSystem::init: the worker task could not start");
             return false;
         }
 
         s_running = true;
+
+        if (!s_helperTask.start(helperLoop, nullptr, "Pip3DHelper", HELPER_STACK_SIZE, HELPER_PRIORITY, os::coreId() == 0 ? 1 : 0))
+            LOGW(::pip3D::LOG_MODULE_CORE, "JobSystem::init: the helper task could not start, one core only");
+
         return true;
-#endif
     }
 
     void JobSystem::shutdown()
@@ -76,22 +133,17 @@ namespace pip3D
             return;
 
         waitAll();
-
         s_running = false;
+        s_helperTask.kill();
 
-        if (s_workerTask)
+        if (s_workerTask.valid())
         {
-            xTaskNotifyGive(s_workerTask);
-            vTaskDelay(1);
-            vTaskDelete(s_workerTask);
-            s_workerTask = nullptr;
+            s_workerTask.notify();
+            os::delayMs(1);
+            s_workerTask.kill();
         }
 
-        if (s_doneSemaphore)
-        {
-            vSemaphoreDelete(s_doneSemaphore);
-            s_doneSemaphore = nullptr;
-        }
+        s_doneSemaphore.destroy();
 
         s_head = 0;
         s_tail = 0;
@@ -101,7 +153,7 @@ namespace pip3D
     {
         if (unlikely(!s_running || !func))
         {
-            LOGW(::pip3D::Debug::LOG_MODULE_CORE,
+            LOGW(::pip3D::LOG_MODULE_CORE,
                  "JobSystem::submit rejected: running=%d func=%p",
                  (int)s_running, (void *)func);
             return false;
@@ -112,7 +164,7 @@ namespace pip3D
 
         if (nextHead == s_tail)
         {
-            LOGW(::pip3D::Debug::LOG_MODULE_CORE,
+            LOGW(::pip3D::LOG_MODULE_CORE,
                  "JobSystem::submit: queue full, job rejected");
             return false;
         }
@@ -122,8 +174,7 @@ namespace pip3D
         memFence();
         s_head = nextHead;
 
-        if (s_workerTask)
-            xTaskNotifyGive(s_workerTask);
+        s_workerTask.notify();
 
         return true;
     }
@@ -135,7 +186,7 @@ namespace pip3D
 
         for (;;)
         {
-            while (xSemaphoreTake(s_doneSemaphore, 0) == pdTRUE)
+            while (s_doneSemaphore.tryTake())
             {
             }
 
@@ -145,9 +196,56 @@ namespace pip3D
             if (pending == 0)
                 return true;
 
-            if (xSemaphoreTake(s_doneSemaphore, portMAX_DELAY) != pdTRUE)
-                return false;
+            s_doneSemaphore.take();
         }
+    }
+
+    void JobSystem::runTwo(void (*part)(void *, int), void *userData)
+    {
+        if (!s_running)
+        {
+            part(userData, 0);
+            part(userData, 1);
+            return;
+        }
+
+        if (!s_helperTask.valid())
+        {
+            part(userData, 0);
+            part(userData, 1);
+            return;
+        }
+
+        s_fork.part = part;
+        s_fork.userData = userData;
+        memFence();
+        s_fork.state = FORK_POSTED;
+        memFence();
+        if (s_helperAsleep)
+            s_helperTask.notify();
+
+        part(userData, 0);
+
+        if (__sync_bool_compare_and_swap(&s_fork.state, FORK_POSTED, FORK_CANCELLED))
+        {
+            part(userData, 1);
+        }
+        else
+        {
+            const uint32_t t0 = cpuCycles();
+            while (s_fork.state != FORK_DONE)
+            {
+            }
+            s_spinCycles += cpuCycles() - t0;
+        }
+        memFence();
+    }
+
+    uint32_t JobSystem::takeSpinCycles()
+    {
+        const uint32_t c = s_spinCycles;
+        s_spinCycles = 0;
+        return c;
     }
 
     void JobSystem::workerLoop(void *param)
@@ -156,7 +254,7 @@ namespace pip3D
 
         for (;;)
         {
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            os::waitNotify();
 
             if (!s_running)
                 return;
@@ -168,13 +266,13 @@ namespace pip3D
                     break;
 
                 memFence();
-                Job job = s_jobQueue[tail];
+                const Job job = s_jobQueue[tail];
                 s_tail = (tail + 1) & JOB_MASK;
 
                 if (job.func)
                     job.func(job.userData);
 
-                xSemaphoreGive(s_doneSemaphore);
+                s_doneSemaphore.give();
             }
         }
     }
@@ -201,7 +299,13 @@ namespace pip3D
 
     bool JobSystem::waitAll() { return true; }
 
-    void JobSystem::workerLoop(void *param) { (void)param; }
+    void JobSystem::runTwo(void (*part)(void *, int), void *userData)
+    {
+        part(userData, 0);
+        part(userData, 1);
+    }
+
+    uint32_t JobSystem::takeSpinCycles() { return 0; }
 
 #endif
 }

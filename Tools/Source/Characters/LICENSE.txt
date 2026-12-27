@@ -1,0 +1,9 @@
+Human.glb
+"Low-poly test dummy" by HipDaMaster, Creative Commons Attribution 4.0 International (CC BY 4.0)
+Source: https://sketchfab.com/3d-models/low-poly-test-dummy-2f0d22a321d846eb80bf7497a527c5d2
+The engine's built-in human (Pip3D/Scene/Character/Human.hpp) is made from it: credit HipDaMaster where it is shown.
+
+CesiumMan.glb, RiggedFigure.glb
+(c) 2017, Cesium. Creative Commons Attribution 4.0 International (CC BY 4.0)
+Source: https://github.com/KhronosGroup/glTF-Sample-Assets (Models/CesiumMan, Models/RiggedFigure)
+Test assets for the skeleton/skin importer only; credit Cesium if they ship in a product.

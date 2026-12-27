@@ -1,504 +1,442 @@
 #pragma once
 
-#include <algorithm>
 #include <cmath>
 
+#include "Camera/Motion/Animation.hpp"
+#include "Camera/Motion/Shake.hpp"
+#include "Core/Display.hpp"
 #include "Core/Platform.hpp"
-#include "Animation.hpp"
-#include "Frustum.hpp"
-#include "Math/Algebra.hpp"
-#include "Shake.hpp"
+#include "Math/FastMath.hpp"
+#include "Math/Quaternion.hpp"
+#include "Math/Vector.hpp"
 
 namespace pip3D
 {
-  struct Camera
-  {
-    Vector3 position;
-    Vector3 target;
-    Vector3 up;
-
-    float fov = 60.0f;
-    float nearPlane = 0.1f;
-    float farPlane = 100.0f;
-
-    CameraAnimation anim;
-    CameraShake shakeState;
-
-    static constexpr float kAspectEps = 1e-6f;
-    static constexpr float kPitchLimit = 1.5533f;
-    static constexpr float kPitchLimitDeg = kPitchLimit * kRadToDeg;
-
-    struct Cache
+    struct CameraBasis
     {
-      uint8_t flags = CameraDirty::ALL;
-      float lastAspect = 0.0f;
-      Vector3 cachedForward;
-      Vector3 cachedRight;
-      Matrix4x4 view;
-      Matrix4x4 proj;
-      Matrix4x4 viewProj;
+        Vector3 rowX;
+        Vector3 rowY;
+        Vector3 rowZ;
     };
-    mutable Cache cache;
 
-  private:
-    float yaw_ = 0.0f;
-    float pitch_ = 0.0f;
-
-    void recomputeAnglesFromForward(const Vector3 &fwd)
+    namespace detail
     {
-      yaw_ = atan2f(fwd.x, fwd.z);
-      pitch_ = asinf(clamp(fwd.y, -1.0f, 1.0f));
+        struct CameraAccess;
     }
 
-  public:
-    Camera(const Vector3 &pos = Vector3(0, 0, -5),
-           const Vector3 &tgt = Vector3(0, 0, 0),
-           const Vector3 &upVec = Vector3(0, 1, 0))
-        : position(pos), target(tgt), up(upVec)
+    struct Camera
     {
-      up.normalize();
-      Vector3 fwd = target - position;
-      float lenSq = fwd.lengthSquared();
-      if (likely(lenSq > 1e-12f))
-        fwd *= FastMath::fastInvSqrt(lenSq);
-      else
-        fwd = Vector3(0, 0, 1);
-      recomputeAnglesFromForward(fwd);
-    }
+        Vector3 eye;
+        Vector3 target;
+        Vector3 up;
 
-    PIP3D_FORCE_INLINE const Matrix4x4 &getViewMatrix() const
-    {
-      if (cache.flags & CameraDirty::VIEW)
-      {
-        recomputeView();
-        cache.flags |= CameraDirty::VP;
-      }
-      return cache.view;
-    }
+        float fovY = 60.0f;
+        float zNear = 0.1f;
+        float zFar = 100.0f;
 
-    PIP3D_FORCE_INLINE const Matrix4x4 &getProjectionMatrix(float aspect) const
-    {
-      if (unlikely(cache.flags & CameraDirty::PROJ) ||
-          fabsf(aspect - cache.lastAspect) > kAspectEps)
-      {
-        recomputeProj(aspect);
-        cache.flags |= CameraDirty::VP;
-      }
-      return cache.proj;
-    }
+        static constexpr float kPitchLimit = 1.5533f;
+        static constexpr float kPitchLimitDeg = kPitchLimit * kRadToDeg;
 
-    PIP3D_FORCE_INLINE const Matrix4x4 &getViewProjectionMatrix(float aspect) const
-    {
-      uint8_t f = cache.flags;
-      if (f & CameraDirty::VP)
-      {
-        if (f & CameraDirty::VIEW)
-          recomputeView();
-        if (unlikely((f & CameraDirty::PROJ) ||
-                     fabsf(aspect - cache.lastAspect) > kAspectEps))
-          recomputeProj(aspect);
-        cache.viewProj = cache.proj * cache.view;
-        cache.flags &= ~CameraDirty::VP;
-      }
-      return cache.viewProj;
-    }
-
-    PIP3D_FORCE_INLINE const Vector3 &forward() const
-    {
-      if (cache.flags & CameraDirty::VECTORS)
-        updateVectors();
-      return cache.cachedForward;
-    }
-    PIP3D_FORCE_INLINE const Vector3 &right() const
-    {
-      if (cache.flags & CameraDirty::VECTORS)
-        updateVectors();
-      return cache.cachedRight;
-    }
-    PIP3D_FORCE_INLINE const Vector3 &upVec() const { return up; }
-
-    PIP3D_FORCE_INLINE void move(float fwdAmt, float rightAmt, float upAmt)
-    {
-      if (fwdAmt == 0.0f && rightAmt == 0.0f && upAmt == 0.0f)
-        return;
-
-      Vector3 delta;
-      if (fwdAmt != 0.0f || rightAmt != 0.0f)
-      {
-        if (cache.flags & CameraDirty::VECTORS)
-          updateVectors();
-        delta = cache.cachedForward * fwdAmt + cache.cachedRight * rightAmt;
-        if (upAmt != 0.0f)
-          delta += up * upAmt;
-      }
-      else
-      {
-        delta = up * upAmt;
-      }
-
-      position += delta;
-      target += delta;
-      invalidateView();
-    }
-
-    PIP3D_FORCE_INLINE void moveForward(float d) { move(d, 0.0f, 0.0f); }
-    PIP3D_FORCE_INLINE void moveBackward(float d) { move(-d, 0.0f, 0.0f); }
-    PIP3D_FORCE_INLINE void moveRight(float d) { move(0.0f, d, 0.0f); }
-    PIP3D_FORCE_INLINE void moveLeft(float d) { move(0.0f, -d, 0.0f); }
-    PIP3D_FORCE_INLINE void moveUp(float d) { move(0.0f, 0.0f, d); }
-    PIP3D_FORCE_INLINE void moveDown(float d) { move(0.0f, 0.0f, -d); }
-
-    PIP3D_FORCE_INLINE void rotateDeg(float yawDeg, float pitchDeg)
-    {
-      rotateRad(yawDeg * kDegToRad, pitchDeg * kDegToRad);
-    }
-
-    void rotateRad(float yawRad, float pitchRad)
-    {
-      yaw_ += yawRad;
-      pitch_ += pitchRad;
-
-      if (pitch_ > kPitchLimit)
-        pitch_ = kPitchLimit;
-      if (pitch_ < -kPitchLimit)
-        pitch_ = -kPitchLimit;
-
-      float sp, cp;
-      FastMath::fastSinCos(pitch_, sp, cp);
-      float sy, cy;
-      FastMath::fastSinCos(yaw_, sy, cy);
-
-      const Vector3 finalFwd(sy * cp, sp, cy * cp);
-
-      Vector3 d = target - position;
-      float distSq = d.lengthSquared();
-      float dist = (distSq > 1e-12f)
-                       ? distSq * FastMath::fastInvSqrt(distSq)
-                       : 1.0f;
-
-      target = position + finalFwd * dist;
-      invalidateView();
-    }
-
-    void setOrientation(float yawRad, float pitchRad)
-    {
-
-      if (pitchRad > kPitchLimit)
-        pitchRad = kPitchLimit;
-      else if (pitchRad < -kPitchLimit)
-        pitchRad = -kPitchLimit;
-
-      yaw_ = FastMath::fastWrapCentered(yawRad, kTwoPi);
-      pitch_ = pitchRad;
-
-      float sp, cp;
-      FastMath::fastSinCos(pitch_, sp, cp);
-      float sy, cy;
-      FastMath::fastSinCos(yaw_, sy, cy);
-
-      const Vector3 finalFwd(sy * cp, sp, cy * cp);
-
-      Vector3 d = target - position;
-      float distSq = d.lengthSquared();
-      float dist = (distSq > 1e-12f)
-                       ? distSq * FastMath::fastInvSqrt(distSq)
-                       : 1.0f;
-
-      target = position + finalFwd * dist;
-      invalidateView();
-    }
-
-    PIP3D_FORCE_INLINE void setOrientationDeg(float yawDeg, float pitchDeg)
-    {
-      setOrientation(yawDeg * kDegToRad,
-                     pitchDeg * kDegToRad);
-    }
-
-    PIP3D_FORCE_INLINE void rollDeg(float angleDeg)
-    {
-      rollRad(angleDeg * kDegToRad);
-    }
-
-    void rollRad(float angleRad)
-    {
-      if (cache.flags & CameraDirty::VECTORS)
-        updateVectors();
-      Quaternion q = Quaternion::fromAxisAngle(cache.cachedForward, angleRad);
-      up = q.rotate(up);
-      up.normalize();
-      invalidateView();
-    }
-
-    PIP3D_FORCE_INLINE void lookAt(const Vector3 &newTarget)
-    {
-      target = newTarget;
-      Vector3 fwd = target - position;
-      float lenSq = fwd.lengthSquared();
-      if (likely(lenSq > 1e-12f))
-        fwd *= FastMath::fastInvSqrt(lenSq);
-      else
-        fwd = Vector3(0, 0, 1);
-      recomputeAnglesFromForward(fwd);
-      invalidateView();
-    }
-
-    PIP3D_FORCE_INLINE void lookAt(const Vector3 &newTarget, const Vector3 &newUp)
-    {
-      target = newTarget;
-      up = newUp;
-      up.normalize();
-      Vector3 fwd = target - position;
-      float lenSq = fwd.lengthSquared();
-      if (likely(lenSq > 1e-12f))
-        fwd *= FastMath::fastInvSqrt(lenSq);
-      else
-        fwd = Vector3(0, 0, 1);
-      recomputeAnglesFromForward(fwd);
-      invalidateView();
-    }
-
-    void orbit(const Vector3 &center, float radius, float azimuth, float elevation)
-    {
-      yaw_ = azimuth;
-      pitch_ = elevation;
-
-      float sinEl, cosEl, sinAz, cosAz;
-      FastMath::fastSinCos(elevation, sinEl, cosEl);
-      FastMath::fastSinCos(azimuth, sinAz, cosAz);
-
-      const float rCosEl = radius * cosEl;
-      const float rSinEl = radius * sinEl;
-
-      position = Vector3(center.x + rCosEl * cosAz,
-                         center.y + rSinEl,
-                         center.z + rCosEl * sinAz);
-      target = center;
-      invalidateView();
-    }
-
-    PIP3D_FORCE_INLINE void setPerspective(float fovDegrees = 60.0f, float n = 0.1f, float f = 100.0f)
-    {
-      fov = fmaxf(1.0f, fminf(179.0f, fovDegrees));
-      nearPlane = fmaxf(0.001f, n);
-      farPlane = fmaxf(nearPlane + 0.1f, f);
-      invalidateProjection();
-    }
-
-    PIP3D_FORCE_INLINE void animateTo(const Vector3 &newPos, const Vector3 &newTgt,
-                                      float dur = 1.0f,
-                                      CameraAnimation::Type t = CameraAnimation::SMOOTH)
-    {
-      anim.reset(position, target, up, fov,
-                 newPos, newTgt, up, fov, dur, t);
-    }
-
-    PIP3D_FORCE_INLINE void animatePos(const Vector3 &newPos, float dur = 1.0f)
-    {
-      animateTo(newPos, target + (newPos - position), dur);
-    }
-
-    PIP3D_FORCE_INLINE void animateTarget(const Vector3 &newTgt, float dur = 1.0f)
-    {
-      animateTo(position, newTgt, dur);
-    }
-
-    PIP3D_FORCE_INLINE void animateFOV(float newFov, float dur = 1.0f)
-    {
-      anim.reset(position, target, up, fov,
-                 position, target, up, newFov,
-                 dur, CameraAnimation::SMOOTH);
-    }
-
-    void updateAnim(float dt)
-    {
-      shakeState.update(dt);
-      if (shakeState.trauma > 0.0f)
-        cache.flags |= CameraDirty::VIEW | CameraDirty::VP;
-
-      if (!anim.active)
-        return;
-
-      const float st = anim.tick(dt);
-
-      position = anim.startPos + anim.deltaPos * st;
-      target = anim.startTgt + anim.deltaTgt * st;
-      up = anim.startUp + anim.deltaUp * st;
-      up.normalize();
-      fov = anim.startFov + anim.deltaFov * st;
-
-      if (anim.deltaTgt.lengthSquared() > 1e-12f)
-      {
-        Vector3 fwd = target - position;
-        float lenSq = fwd.lengthSquared();
-        if (likely(lenSq > 1e-12f))
-          fwd *= FastMath::fastInvSqrt(lenSq);
-        recomputeAnglesFromForward(fwd);
-      }
-
-      cache.flags |= anim.dirtyMask;
-    }
-
-    PIP3D_FORCE_INLINE void stopAnim() { anim.stop(); }
-    PIP3D_FORCE_INLINE bool isAnimating() const { return anim.active; }
-
-    PIP3D_FORCE_INLINE void shake(float amount) { shakeState.addTrauma(amount); }
-    PIP3D_FORCE_INLINE void shakeExplosion() { shakeState.addExplosion(); }
-    PIP3D_FORCE_INLINE void shakeDamage() { shakeState.addDamage(); }
-    PIP3D_FORCE_INLINE void shakeStep() { shakeState.addStep(); }
-    PIP3D_FORCE_INLINE void shakeLanding() { shakeState.addLanding(); }
-
-    PIP3D_FORCE_INLINE void markDirty() { cache.flags = CameraDirty::ALL; }
-    PIP3D_FORCE_INLINE bool isViewDirty() const { return (cache.flags & CameraDirty::VIEW) != 0; }
-    PIP3D_FORCE_INLINE bool isProjDirty() const { return (cache.flags & CameraDirty::PROJ) != 0; }
-
-    PIP3D_FORCE_INLINE float yaw() const { return yaw_; }
-    PIP3D_FORCE_INLINE float pitch() const { return pitch_; }
-
-  private:
-    PIP3D_FORCE_INLINE void invalidateView()
-    {
-      cache.flags |= CameraDirty::VIEW | CameraDirty::VP | CameraDirty::VECTORS;
-    }
-    PIP3D_FORCE_INLINE void invalidateProjection()
-    {
-      cache.flags |= CameraDirty::PROJ | CameraDirty::VP;
-    }
-
-    PIP3D_FORCE_INLINE void recomputeView() const
-    {
-      if (shakeState.trauma > 0.0f)
-      {
-        if (cache.flags & CameraDirty::VECTORS)
-          updateVectors();
-
-        float pitch, yaw, roll;
-        Vector3 offset;
-        shakeState.getOffsets(pitch, yaw, roll, offset);
-
-        Vector3 fwd = cache.cachedForward;
-        const Vector3 &rightVec = cache.cachedRight;
-
-        Vector3 effPos = position + rightVec * offset.x + up * offset.y + fwd * offset.z;
-        Vector3 effUp = up;
-        Vector3 effTgt;
-
-        if (pitch != 0.0f || yaw != 0.0f || roll != 0.0f)
+        Camera(const Vector3 &pos = Vector3(0, 0, -5),
+               const Vector3 &tgt = Vector3(0, 0, 0),
+               const Vector3 &upVec = Vector3(0, 1, 0))
+            : eye(pos), target(tgt), up(upVec)
         {
-          Quaternion qShake = Quaternion::fromEuler(pitch * kDegToRad,
-                                                    yaw * kDegToRad,
-                                                    roll * kDegToRad);
-          fwd = qShake.rotate(fwd);
-          effTgt = effPos + fwd;
-          effUp = qShake.rotate(up);
-          float upLen = effUp.lengthSquared();
-          if (likely(upLen > 1e-12f))
-            effUp *= FastMath::fastInvSqrt(upLen);
-        }
-        else
-        {
-          effTgt = effPos + fwd;
+            up.normalize();
         }
 
-        cache.view.lookAt(effPos, effTgt, effUp);
-      }
-      else
-      {
-        cache.view.lookAt(position, target, up);
-      }
+        PIP3D_FORCE_INLINE const Vector3 &forward() const
+        {
+            if (mem.flags & kBasisStale)
+                rebuild();
+            return mem.fwd;
+        }
+        PIP3D_FORCE_INLINE const Vector3 &right() const
+        {
+            if (mem.flags & kBasisStale)
+                rebuild();
+            return mem.side;
+        }
 
-      cache.flags &= ~CameraDirty::VIEW;
-    }
+        PIP3D_FORCE_INLINE float yaw() const
+        {
+            needAngles();
+            return yaw_ * kRadToDeg;
+        }
+        PIP3D_FORCE_INLINE float pitch() const
+        {
+            needAngles();
+            return pitch_ * kRadToDeg;
+        }
 
-    PIP3D_FORCE_INLINE void recomputeProj(float aspect) const
+        void place(const Vector3 &pos, float yawDeg, float pitchDeg)
+        {
+            target += pos - eye;
+            eye = pos;
+            aimAngles(yawDeg * kDegToRad, pitchDeg * kDegToRad);
+        }
+
+        void setPose(const Vector3 &pos, const Vector3 &tgt,
+                     const Vector3 &upVec = Vector3(0.0f, 1.0f, 0.0f))
+        {
+            eye = pos;
+            target = tgt;
+            up = upVec;
+            up.normalize();
+            dirtyAim();
+        }
+
+        PIP3D_FORCE_INLINE void lookAt(const Vector3 &point)
+        {
+            target = point;
+            dirtyAim();
+        }
+
+        PIP3D_FORCE_INLINE void lookAt(const Vector3 &point, const Vector3 &upVec)
+        {
+            target = point;
+            up = upVec;
+            up.normalize();
+            dirtyAim();
+        }
+
+        PIP3D_FORCE_INLINE void rotate(float yawDeg, float pitchDeg)
+        {
+            needAngles();
+            aimAngles(yaw_ + yawDeg * kDegToRad, pitch_ + pitchDeg * kDegToRad);
+        }
+
+        PIP3D_FORCE_INLINE void setOrientation(float yawDeg, float pitchDeg)
+        {
+            aimAngles(yawDeg * kDegToRad, pitchDeg * kDegToRad);
+        }
+
+        void orbit(const Vector3 &pivot, float distance, float azimuthDeg, float elevationDeg)
+        {
+            float se, ce, sa, ca;
+            fastSinCos(elevationDeg * kDegToRad, se, ce);
+            fastSinCos(azimuthDeg * kDegToRad, sa, ca);
+            const float flat = distance * ce;
+            eye = Vector3(pivot.x + flat * ca, pivot.y + distance * se, pivot.z + flat * sa);
+            target = pivot;
+            dirtyAim();
+        }
+
+        PIP3D_FORCE_INLINE void move(float fwd, float side, float lift)
+        {
+            if (fwd == 0.0f && side == 0.0f && lift == 0.0f)
+                return;
+            const Vector3 d = forward() * fwd + right() * side + up * lift;
+            eye += d;
+            target += d;
+            dirtyView();
+        }
+
+        PIP3D_FORCE_INLINE void moveFlat(float fwd, float side, float lift = 0.0f)
+        {
+            if (fwd == 0.0f && side == 0.0f && lift == 0.0f)
+                return;
+            needAngles();
+            float sy, cy;
+            fastSinCos(yaw_, sy, cy);
+            const Vector3 d(sy * fwd - cy * side, lift, cy * fwd + sy * side);
+            eye += d;
+            target += d;
+            dirtyView();
+        }
+
+        PIP3D_FORCE_INLINE void moveWorld(float dx, float dy, float dz)
+        {
+            const Vector3 d(dx, dy, dz);
+            eye += d;
+            target += d;
+            dirtyView();
+        }
+
+        PIP3D_FORCE_INLINE void setFrustum(float fovDeg = 60.0f, float n = 0.1f, float f = 100.0f)
+        {
+            fovY = clamp(fovDeg, 1.0f, 179.0f);
+            zNear = maxf(0.001f, n);
+            zFar = maxf(zNear + 0.1f, f);
+            dirtyProj();
+        }
+
+        PIP3D_FORCE_INLINE void setFov(float fovDeg)
+        {
+            fovY = clamp(fovDeg, 1.0f, 179.0f);
+            dirtyProj();
+        }
+
+        PIP3D_FORCE_INLINE void animateShot(const Vector3 &pos, const Vector3 &tgt, float fovDeg,
+                                            float dur = 1.0f, CameraAnimationType ease = SMOOTH)
+        {
+            anim.begin(eye, target, up, fovY, pos, tgt, up, fovDeg, dur, ease);
+        }
+
+        PIP3D_FORCE_INLINE void animateTo(const Vector3 &pos, const Vector3 &tgt,
+                                          float dur = 1.0f, CameraAnimationType ease = SMOOTH)
+        {
+            animateShot(pos, tgt, fovY, dur, ease);
+        }
+
+        PIP3D_FORCE_INLINE void animatePos(const Vector3 &pos, float dur = 1.0f)
+        {
+            animateTo(pos, target + (pos - eye), dur);
+        }
+
+        PIP3D_FORCE_INLINE void animateTarget(const Vector3 &tgt, float dur = 1.0f)
+        {
+            animateTo(eye, tgt, dur);
+        }
+
+        PIP3D_FORCE_INLINE void animateFov(float fovDeg, float dur = 1.0f, CameraAnimationType ease = SMOOTH)
+        {
+            animateShot(eye, target, fovDeg, dur, ease);
+        }
+
+        void updateAnim(float dt)
+        {
+            shaker.update(dt);
+            if (shaker.trauma > 0.0f)
+                mem.flags |= kView | kViewProj | kBasisStale;
+
+            if (!anim.live)
+                return;
+
+            const float k = anim.tick(dt);
+
+            if (anim.movesPos | anim.movesTgt)
+            {
+                if (anim.movesPos)
+                    eye = anim.startPos + anim.deltaPos * k;
+                if (anim.movesTgt)
+                    target = anim.startTgt + anim.deltaTgt * k;
+                if (anim.movesUp)
+                {
+                    up = anim.startUp + anim.deltaUp * k;
+                    up.normalize();
+                }
+                dirtyView();
+                if (anim.fixAngles)
+                    mem.flags |= kAnglesStale;
+            }
+
+            if (anim.touchFov)
+            {
+                fovY = anim.startFov + anim.deltaFov * k;
+                dirtyProj();
+            }
+        }
+
+        void stopAnim()
+        {
+            if (!anim.live)
+                return;
+            anim.stop();
+            mem.flags |= kAnglesStale;
+        }
+        PIP3D_FORCE_INLINE bool isAnimating() const { return anim.live; }
+        PIP3D_FORCE_INLINE float animProgress() const { return anim.progress(); }
+
+        PIP3D_FORCE_INLINE void shake(float amount) { shaker.addTrauma(amount); }
+        PIP3D_FORCE_INLINE void shakeExplosion() { shaker.addTrauma(1.00f); }
+        PIP3D_FORCE_INLINE void shakeDamage() { shaker.addTrauma(0.55f); }
+        PIP3D_FORCE_INLINE void shakeLanding() { shaker.addTrauma(0.35f); }
+        PIP3D_FORCE_INLINE void shakeStep() { shaker.addTrauma(0.12f); }
+        PIP3D_FORCE_INLINE void clearShake() { shaker.clear(); }
+        PIP3D_FORCE_INLINE bool isShaking() const { return shaker.isActive(); }
+
+        PIP3D_FORCE_INLINE void markDirty() { mem.flags = kAll; }
+
+        bool pickRay(float screenX, float screenY, const Viewport &viewport,
+                     Vector3 &outOrigin, Vector3 &outDir) const
+        {
+            const float halfW = static_cast<float>(viewport.width) * 0.5f;
+            const float halfH = static_cast<float>(viewport.height) * 0.5f;
+            if (unlikely(halfW <= 0.0f || halfH <= 0.0f))
+                return false;
+
+            const float ndcX = (screenX - (static_cast<float>(viewport.x) + halfW)) / halfW;
+            const float ndcY = -((screenY - (static_cast<float>(viewport.y) + halfH)) / halfH);
+
+            float sinHalf, cosHalf;
+            fastSinCos(fovY * 0.5f * kDegToRad, sinHalf, cosHalf);
+            const float tanV = (absf(cosHalf) > 1e-6f) ? sinHalf * fastReciprocal(cosHalf) : 1e6f;
+            const float tanH = tanV * (static_cast<float>(viewport.width) *
+                                       fastReciprocal(static_cast<float>(viewport.height)));
+
+            Vector3 dir = forward() + right() * (ndcX * tanH) + up * (ndcY * tanV);
+            dir.normalize();
+            outOrigin = eye;
+            outDir = dir;
+            return true;
+        }
+
+    private:
+        friend class CameraTimeline;
+        friend struct detail::CameraAccess;
+
+        enum : uint8_t
+        {
+            kView = 0x01,
+            kProj = 0x02,
+            kViewProj = 0x04,
+            kBasisStale = 0x10,
+            kAnglesStale = 0x20,
+            kAll = kView | kProj | kViewProj | kBasisStale | kAnglesStale
+        };
+
+        struct Memo
+        {
+            uint8_t flags = kAll;
+            Vector3 fwd;
+            Vector3 side;
+            CameraBasis axes;
+            Vector3 viewEye;
+        };
+
+        mutable Memo mem;
+        detail::CameraAnimation anim;
+        detail::CameraShake shaker;
+        mutable float yaw_ = 0.0f;
+        mutable float pitch_ = 0.0f;
+
+        PIP3D_FORCE_INLINE const CameraBasis &viewAxes() const
+        {
+            if (mem.flags & kBasisStale)
+                rebuild();
+            return mem.axes;
+        }
+        PIP3D_FORCE_INLINE const Vector3 &viewEye() const
+        {
+            if (mem.flags & kBasisStale)
+                rebuild();
+            return mem.viewEye;
+        }
+
+        PIP3D_FORCE_INLINE void dirtyView() { mem.flags |= kView | kViewProj | kBasisStale; }
+        PIP3D_FORCE_INLINE void dirtyAim()
+        {
+            mem.flags |= kView | kViewProj | kBasisStale | kAnglesStale;
+        }
+        PIP3D_FORCE_INLINE void dirtyProj() { mem.flags |= kProj | kViewProj; }
+
+        void aimAngles(float yawRad, float pitchRad)
+        {
+            yaw_ = fastWrapCentered(yawRad, kTwoPi);
+            pitch_ = clamp(pitchRad, -kPitchLimit, kPitchLimit);
+            mem.flags &= static_cast<uint8_t>(~kAnglesStale);
+
+            float sp, cp, sy, cy;
+            fastSinCos(pitch_, sp, cp);
+            fastSinCos(yaw_, sy, cy);
+
+            const Vector3 d = target - eye;
+            const float l2 = d.lengthSquared();
+            const float rough = (l2 > 1e-12f) ? l2 * fastInvSqrt(l2) : 1.0f;
+            const uint32_t bits = (__builtin_bit_cast(uint32_t, rough) + 0x800u) & ~0xFFFu;
+            target = eye + Vector3(sy * cp, sp, cy * cp) * __builtin_bit_cast(float, bits);
+            dirtyView();
+        }
+
+        PIP3D_FORCE_INLINE void needAngles() const
+        {
+            if (unlikely(mem.flags & kAnglesStale))
+                syncAngles();
+        }
+
+        void syncAngles() const
+        {
+            Vector3 f = target - eye;
+            const float l2 = f.lengthSquared();
+            if (likely(l2 > 1e-12f))
+                f *= fastInvSqrt(l2);
+            else
+                f = Vector3(0, 0, 1);
+            yaw_ = atan2f(f.x, f.z);
+            pitch_ = asinf(clamp(f.y, -1.0f, 1.0f));
+            mem.flags &= static_cast<uint8_t>(~kAnglesStale);
+        }
+
+        PIP3D_FORCE_INLINE static Vector3 sideOf(const Vector3 &f, const Vector3 &upRef)
+        {
+            Vector3 s = f.cross(upRef);
+            float l2 = s.lengthSquared();
+            if (unlikely(l2 <= 1e-10f))
+            {
+                Vector3 alt;
+                if (absf(f.x) <= absf(f.y) && absf(f.x) <= absf(f.z))
+                    alt = Vector3(1.0f, 0.0f, 0.0f);
+                else if (absf(f.y) <= absf(f.z))
+                    alt = Vector3(0.0f, 1.0f, 0.0f);
+                else
+                    alt = Vector3(0.0f, 0.0f, 1.0f);
+                s = f.cross(alt);
+                l2 = s.lengthSquared();
+            }
+            if (likely(l2 > 1e-12f))
+                s *= fastInvSqrt(l2);
+            return s;
+        }
+
+        void rebuild() const
+        {
+            Vector3 f = target - eye;
+            const float l2 = f.lengthSquared();
+            if (likely(l2 > 1e-12f))
+                f *= fastInvSqrt(l2);
+            else
+                f = Vector3(0, 0, 1);
+
+            const Vector3 s = sideOf(f, up);
+            mem.fwd = f;
+            mem.side = s;
+
+            if (shaker.trauma > 0.0f)
+            {
+                float sPitch, sYaw, sRoll;
+                Vector3 shift;
+                shaker.getOffsets(sPitch, sYaw, sRoll, shift);
+
+                Vector3 effF = f;
+                Vector3 effUp = up;
+                if (sPitch != 0.0f || sYaw != 0.0f || sRoll != 0.0f)
+                {
+                    const Quaternion q = fromEuler(sPitch * kDegToRad, sYaw * kDegToRad, sRoll * kDegToRad);
+                    effF = q.rotate(f);
+                    effUp = q.rotate(up);
+                    const float u2 = effUp.lengthSquared();
+                    if (likely(u2 > 1e-12f))
+                        effUp *= fastInvSqrt(u2);
+                }
+
+                const Vector3 effS = sideOf(effF, effUp);
+                mem.axes.rowX = effS;
+                mem.axes.rowY = effS.cross(effF);
+                mem.axes.rowZ = -effF;
+                mem.viewEye = eye + s * shift.x + up * shift.y + f * shift.z;
+            }
+            else
+            {
+                mem.axes.rowX = s;
+                mem.axes.rowY = s.cross(f);
+                mem.axes.rowZ = -f;
+                mem.viewEye = eye;
+            }
+
+            mem.flags &= ~kBasisStale;
+        }
+    };
+
+    namespace detail
     {
-
-      cache.proj.setPerspective(fov * kDegToRad, aspect, nearPlane, farPlane);
-      cache.flags &= ~CameraDirty::PROJ;
-      cache.lastAspect = aspect;
+        struct CameraAccess
+        {
+            static const CameraBasis &axes(const Camera &c) { return c.viewAxes(); }
+            static const Vector3 &eye(const Camera &c) { return c.viewEye(); }
+            static bool viewDirty(const Camera &c) { return (c.mem.flags & Camera::kView) != 0; }
+            static bool projDirty(const Camera &c) { return (c.mem.flags & Camera::kProj) != 0; }
+            static void clearStale(Camera &c) { c.mem.flags &= static_cast<uint8_t>(~(Camera::kView | Camera::kProj | Camera::kViewProj)); }
+        };
     }
-
-    PIP3D_FORCE_INLINE void updateVectors() const
-    {
-      cache.cachedForward = target - position;
-      float fwdLenSq = cache.cachedForward.lengthSquared();
-      if (unlikely(fwdLenSq < 1e-12f))
-      {
-        cache.cachedForward = Vector3(0, 0, 1);
-      }
-      else
-      {
-        cache.cachedForward *= FastMath::fastInvSqrt(fwdLenSq);
-      }
-
-      cache.cachedRight = cache.cachedForward.cross(up);
-      float rightLenSq = cache.cachedRight.lengthSquared();
-      if (unlikely(rightLenSq < 1e-12f))
-      {
-        const Vector3 altUp = (fabsf(cache.cachedForward.y) < 0.999f)
-                                  ? Vector3(0, 1, 0)
-                                  : Vector3(1, 0, 0);
-        cache.cachedRight = cache.cachedForward.cross(altUp);
-        rightLenSq = cache.cachedRight.lengthSquared();
-      }
-      if (likely(rightLenSq > 1e-12f))
-        cache.cachedRight *= FastMath::fastInvSqrt(rightLenSq);
-
-      cache.flags &= ~CameraDirty::VECTORS;
-    }
-  };
-
-  class CameraController
-  {
-  public:
-    PIP3D_FORCE_INLINE static Vector3 project(const Vector3 &v,
-                                              const Matrix4x4 &vp,
-                                              float halfWidth, float halfHeight,
-                                              int16_t viewportX, int16_t viewportY)
-    {
-      const float *PIP3D_RESTRICT m = vp.m;
-      const float clipX = m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12];
-      const float clipY = m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13];
-      const float clipW = m[3] * v.x + m[7] * v.y + m[11] * v.z + m[15];
-
-      const float invW = FastMath::fastReciprocal(clipW);
-      const float invW_hW = invW * halfWidth;
-      const float invW_hH = invW * halfHeight;
-
-      const float screenX = clipX * invW_hW + (halfWidth + static_cast<float>(viewportX));
-      const float screenY = -clipY * invW_hH + (halfHeight + static_cast<float>(viewportY));
-      const float wDepth = g_wBufferScale * invW;
-
-      return Vector3(screenX, screenY, wDepth);
-    }
-
-    PIP3D_FORCE_INLINE static Vector3 project(const Vector3 &v,
-                                              const Matrix4x4 &vp,
-                                              const Viewport &viewport)
-    {
-      return project(v, vp,
-                     static_cast<float>(viewport.width) * 0.5f,
-                     static_cast<float>(viewport.height) * 0.5f,
-                     viewport.x, viewport.y);
-    }
-
-    static void updateViewProjectionIfNeeded(Camera &camera,
-                                             const Viewport &viewport,
-                                             Matrix4x4 &viewMatrix,
-                                             Matrix4x4 &projMatrix,
-                                             Matrix4x4 &viewProjMatrix,
-                                             CameraFrustum &frustum,
-                                             bool &viewProjMatrixDirty)
-    {
-      if (!viewProjMatrixDirty && !camera.isViewDirty() && !camera.isProjDirty())
-        return;
-
-      const float aspect = static_cast<float>(viewport.width) *
-                           FastMath::fastReciprocal(static_cast<float>(viewport.height));
-      viewMatrix = camera.getViewMatrix();
-      projMatrix = camera.getProjectionMatrix(aspect);
-      viewProjMatrix = projMatrix * viewMatrix;
-      viewProjMatrixDirty = false;
-      frustum.extractFromViewProjection(viewProjMatrix);
-    }
-  };
 }

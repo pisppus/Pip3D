@@ -1,78 +1,211 @@
 menu "Pip3D"
 
-    config PIP3D_SCREEN_WIDTH
-        int "Render width (pixels)"
-        range 16 2048
-        default 480
-        help
-            Logical framebuffer width. The panel driver sees the transposed
-            resolution (height x width) because the engine renders in
-            rotated space.
+    menu "Screen and bands"
 
-    config PIP3D_SCREEN_HEIGHT
-        int "Render height (pixels)"
-        range 16 2048
-        default 320
+        config PIP3D_SCREEN_WIDTH
+            int "Render width (pixels)"
+            range 16 2048
+            default 480
+            help
+                Width of the image drawn by the engine. The panel runs in a
+                rotated orientation; rotation and colour order are configured
+                in PipCore.
 
-    config PIP3D_SCREEN_BAND_COUNT
-        int "Horizontal bands per frame"
-        range 1 32
-        default 8
-        help
-            The framebuffer is split into this many bands rendered and
-            flushed one by one, trading CPU spikes for a small band buffer.
+        config PIP3D_SCREEN_HEIGHT
+            int "Render height (pixels)"
+            range 16 2048
+            default 320
+            help
+                Height of the image drawn by the engine. Any value works: the
+                engine first draws into a surface rounded up to a whole number
+                of bands and sends only the visible rows to the panel.
 
-    config PIP3D_DISPLAY_ROTATION
-        int "Panel rotation passed to PipCore (0-3)"
-        range 0 3
-        default 1
+        config PIP3D_SCREEN_BAND_COUNT
+            int "Bands per frame (0 = automatic)"
+            range 0 32
+            default 0
+            help
+                The frame is drawn and sent to the panel in horizontal bands.
+                With 0, the engine picks the band height itself. Any other
+                value is a preference: the engine uses the nearest count that
+                gives a band height in multiples of 8 rows.
 
-    config PIP3D_DISPLAY_ORDER
-        int "Panel color order (0=RGB, 1=BGR)"
-        range 0 1
-        default 1
+        config PIP3D_BAND_BUFFERS
+            int "Band buffers"
+            range 2 8
+            default 3
+            help
+                Number of band-sized buffers used in rotation. Finished bands
+                wait in the buffers to be sent to the panel, letting the CPU
+                keep working while the panel is busy. A value of 2 is ordinary
+                double buffering. Extra buffers are allocated from the heap and
+                can be lent to the light caches when they run short of memory.
 
-    config PIP3D_DISPLAY_INVERT
-        bool "Invert panel colors"
-        default y
+        config PIP3D_BAND_REORDER
+            bool "Order bands to avoid panel idle time"
+            depends on PIP3D_BAND_BUFFERS > 2
+            default y
+            help
+                When spare buffers are available, the renderer can hold back
+                cheap bands and send them between more expensive ones, so the
+                panel does not sit idle. As a result, bands may appear out of
+                top-to-bottom order, and fast panning can produce several tear
+                lines instead of one.
 
-    config PIP3D_DISPLAY_SWAP
-        bool "Swap framebuffer bytes for the panel"
-        default y
-        help
-            The engine framebuffer holds native (little-endian) RGB565
-            pixels, while SPI panels take big-endian bytes. PipCore swaps
-            on the way out only when this is set - the old vendored driver
-            always swapped, so this must stay on.
+    endmenu
 
-    config PIP3D_SIMD
-        bool "SIMD render paths (Xtensa S3 'ee' DSP instructions)"
-        depends on IDF_TARGET_ESP32S3
-        default y
-        help
-            Hand-written 'ee.*' DSP assembly for span fills and the sky
-            gradient. Inflates IRAM (less free heap); scalar fallbacks
-            cover every call site when disabled.
+    menu "Display"
+
+        config PIP3D_DISPLAY_SPI_HZ
+            int "SPI clock (Hz)"
+            range 1000000 80000000
+            default 80000000
+            help
+                Maximum SPI bus clock for sending data to the panel. Lower it
+                if long wires cause noise or image corruption.
+
+        menu "Pins"
+
+            config PIP3D_DISPLAY_MOSI
+                int "MOSI"
+                range -1 48
+                default 6
+                help
+                    SPI data pin. -1 uses the chip's default SPI pin.
+
+            config PIP3D_DISPLAY_SCLK
+                int "SCLK"
+                range -1 48
+                default 5
+                help
+                    SPI clock pin. -1 uses the chip's default SPI pin.
+
+            config PIP3D_DISPLAY_CS
+                int "CS"
+                range -1 48
+                default 7
+                help
+                    Chip select pin. -1 uses the chip's default SPI pin.
+
+            config PIP3D_DISPLAY_DC
+                int "DC"
+                range 0 48
+                default 8
+                help
+                    Data/command (DC) pin, which switches between sending data
+                    and commands.
+
+            config PIP3D_DISPLAY_RST
+                int "RST"
+                range -1 48
+                default -1
+                help
+                    Reset pin. -1 if the line is not connected.
+
+            config PIP3D_DISPLAY_BL
+                int "Backlight"
+                range -1 48
+                default -1
+                help
+                    Backlight control pin. -1 if the backlight is always on.
+
+        endmenu
+
+    endmenu
+
+    menu "Memory"
+
+        config PIP3D_HEAP_RESERVE_KB
+            int "DRAM left free by the caches (KB)"
+            range 0 64
+            default 2
+            help
+                Light and object caches use free DRAM, leaving this amount for
+                tasks, drivers and other allocations. When memory runs short,
+                the engine's core tables can take memory from the caches.
+                Objects without a cache render slightly slower because their
+                lighting is computed during rendering.
+
+        config PIP3D_MESH_POOL_KB
+            int "Mesh chunk pool per core (KB)"
+            range 4 32
+            default 4
+            help
+                Pool of projected mesh chunks. Each core drawing bands has its
+                own pool. Chunks are kept until they have been fully drawn.
+                When the pool is full, chunks are projected again for every
+                band. This is slower but saves memory.
+
+    endmenu
+
+    menu "Limits"
+
+        config PIP3D_MAX_SHADOWS
+            int "Soft shadows per frame"
+            range 1 64
+            default 32
+            help
+                Number of objects that get a soft shadow in a frame (the
+                nearest and largest are chosen). Each shadow in use takes about
+                1 KB of memory, which is freed when the shadow goes idle.
+
+        config PIP3D_MAX_BONES
+            int "Bones per skeleton"
+            range 8 32
+            default 24
+            help
+                Maximum number of bones in one Skeleton or Pose (up to 32 due
+                to 32-bit masks). A rotation and position are stored for each
+                bone, so a higher value increases RAM use for every animated
+                character.
+
+    endmenu
+
+    menu "Performance"
+
+        config PIP3D_SIMD
+            bool "SIMD rendering optimizations for ESP32-S3"
+            depends on IDF_TARGET_ESP32S3
+            default y
+            help
+                Assembly optimizations for fills, gradients and post effects.
+                They use some IRAM, reducing the memory available to the heap.
+                When disabled, slower C++ code produces the same result.
+
+        config PIP3D_FAST_TEXTURES
+            bool "Fast RAM for textured scenes"
+            default n
+            help
+                Fast instruction RAM is limited. By default it holds the code
+                for lit meshes, shadows and lamps. Enable this option for
+                worlds with lighting baked into textures: texture code takes
+                that memory instead, but lit meshes render slower.
+
+    endmenu
 
     menu "Debug"
 
         config PIP3D_ENABLE_LOGGING
-            bool "Engine logging"
-            default y
+            bool "Engine log"
+            default n
+            help
+                Print engine messages to the serial port.
 
         config PIP3D_LOG_DEFAULT_LEVEL
-            int "Engine log level (0=off ... 5=verbose)"
+            int "Engine log level (0 = off ... 5 = verbose)"
             range 0 5
             default 1
             depends on PIP3D_ENABLE_LOGGING
+            help
+                1 = errors, 2 = warnings, 3 = information, 4 = debug,
+                5 = trace.
 
         config PIP3D_ENABLE_GIZMOS
-            bool "Debug gizmos (lines, spheres, AABB)"
-            default y
-
-        config PIP3D_ENABLE_DRAW_TELEMETRY
-            bool "Draw-call telemetry"
+            bool "Debug gizmos"
             default n
+            help
+                Draw Gizmos over the scene. When disabled, all Gizmos calls
+                compile to nothing.
 
     endmenu
 

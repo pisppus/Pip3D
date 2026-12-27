@@ -1,141 +1,166 @@
 #pragma once
 
-#include "Core/Platform.hpp"
-#include "Core/Jobs.hpp"
-#include "Math/Collision.hpp"
-
-#include "Physics/Types.hpp"
-#include "Physics/RigidBody/Body.hpp"
-#include "Physics/RigidBody/Contacts.hpp"
-#include "Physics/RigidBody/Constraints.hpp"
-#include "Physics/RigidBody/Buoyancy.hpp"
-#include "Physics/RigidBody/Resolver.hpp"
-#include "Physics/Manifold.hpp"
-#include "Physics/Collision/Narrowphase.hpp"
-#include "Physics/Collision/Raycast.hpp"
-
-#if PIP3D_TARGET_ESP32
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#endif
+#include "Physics/Body/Body.hpp"
+#include "Physics/Solver/Joint.hpp"
+#include "Physics/Rope/Rope.hpp"
+#include "Rendering/Mesh/Copies.hpp"
+#include "Core/Os.hpp"
 
 namespace pip3D
 {
-        class PhysicsWorld
+    class StaticBoxes;
+    namespace detail
+    {
+        struct Manifold;
+        struct ShapeRef;
+    }
+
+    struct Hit
+    {
+        Body *a;
+        Body *b;
+        Vector3 point;
+        Vector3 normal;
+        float speed;
+    };
+
+    struct PhysicsStats
+    {
+        uint32_t stepUs;
+        uint32_t collideUs;
+        uint32_t solveUs;
+        uint16_t steps;
+        uint16_t pairs;
+        uint16_t contacts;
+        uint16_t awake;
+    };
+
+    class PhysicsWorld : public RayCaster
+    {
+    public:
+        PhysicsWorld();
+        ~PhysicsWorld();
+        PhysicsWorld(const PhysicsWorld &) = delete;
+        PhysicsWorld &operator=(const PhysicsWorld &) = delete;
+
+        bool add(Body *body);
+        void remove(Body *body);
+        bool add(Joint *joint);
+        void remove(Joint *joint);
+        void add(Rope *rope);
+        void remove(Rope *rope);
+        void add(const StaticBoxes *boxes);
+
+        template <class R>
+        void render(R &r) const
         {
-        public:
-                static constexpr int kMaxBodies = 48;
-                static constexpr int kMaxConstraints = 24;
-                static constexpr int kMaxWaterZones = 8;
-                static constexpr int kMaxContacts = 32;
+            r.draw(looks_);
+        }
 
-        private:
-                RigidBody *bodies_[kMaxBodies];
-                int bodyCount_;
+        void setGravity(const Vector3 &g) { gravity_ = g; }
+        const Vector3 &gravity() const { return gravity_; }
+        void setRate(int hz, int substeps = 4);
+        void update(float dt);
 
-                Constraint *constraints_[kMaxConstraints];
-                int constraintCount_;
+        bool raycast(const Ray &ray, RaycastHit &hit, float maxDistance = 100.0f, uint32_t mask = 0xFFFFFFFFu) const override;
+        int overlap(const Vector3 &center, float radius, Body **out, int max, uint32_t mask = 0xFFFFFFFFu) const;
+        Vector3 pushOut(const Vector3 &center, float radius, uint32_t mask = 0xFFFFFFFFu) const;
+        Vector3 pushOut(const Vector3 &bottom, float radius, float height, uint32_t mask = 0xFFFFFFFFu) const;
 
-                BuoyancyZone waterZones_[kMaxWaterZones];
-                int waterZoneCount_;
+        void onHit(void (*fn)(const Hit &hit)) { onHit_ = fn; }
+        void onTrigger(void (*fn)(Body *trigger, Body *other, bool enter)) { onTrigger_ = fn; }
 
-                ManifoldPool manifoldPool_;
+        int bodyCount() const { return count_; }
+        Body *body(int i) const;
+        const PhysicsStats &stats() const { return stats_; }
+        void draw() const;
 
-                ContactManifold *activeContacts_[kMaxContacts];
-                int contactCount_;
+    private:
+        friend struct detail::Phys;
+        friend class Body;
+        friend class Joint;
 
-                Resolver solver;
+        Vector3 push(detail::ShapeRef &probe, uint32_t mask) const;
 
-                Vector3 gravity;
-                float gravityMag_;
-
-                float fixedTimeStep;
-                float accumulator;
-
-                bool sleepSupported_[kMaxBodies];
-                bool sleepDeepPen_[kMaxBodies];
-                bool sleepGravityDriven_[kMaxBodies];
-
-                volatile float pendingFrameDelta_ = 0.0f;
-
-#if PIP3D_TARGET_ESP32
-                TaskHandle_t physicsTask_ = nullptr;
-#endif
-                volatile bool physicsStop_ = false;
-
-                void stepInternal(float deltaTime);
-                void runStepJob(float deltaTime);
-
-                void maybeWake(ContactManifold &info);
-                void updateSleepAndSettle(float deltaTime);
-                void applyRestingVelocityZeroing();
-                void applyKinematicTargets();
-
-                void preStepJoints(float deltaTime);
-                void solveJoints(float deltaTime);
-
-#if PIP3D_TARGET_ESP32
-                static void physicsTaskEntry(void *userData);
-                void spawnPhysicsTask();
-#endif
-                void snapshotRenderTransforms();
-                void processPendingCommands();
-
-        public:
-                PhysicsWorld();
-                ~PhysicsWorld();
-
-                PhysicsWorld(const PhysicsWorld &) = delete;
-                PhysicsWorld &operator=(const PhysicsWorld &) = delete;
-                PhysicsWorld(PhysicsWorld &&) = delete;
-                PhysicsWorld &operator=(PhysicsWorld &&) = delete;
-
-                bool addBody(RigidBody *body);
-                void removeBody(RigidBody *body);
-                bool addConstraint(Constraint *c);
-                void removeConstraint(Constraint *c);
-                void addBuoyancyZone(const BuoyancyZone &zone);
-
-                PIP3D_FORCE_INLINE int getBodyCount() const { return bodyCount_; }
-                PIP3D_FORCE_INLINE int getConstraintCount() const { return constraintCount_; }
-                PIP3D_FORCE_INLINE int getWaterZoneCount() const { return waterZoneCount_; }
-                PIP3D_FORCE_INLINE int getContactCount() const { return contactCount_; }
-
-                PIP3D_FORCE_INLINE RigidBody *getBody(int i) { return (i >= 0 && i < bodyCount_) ? bodies_[i] : nullptr; }
-                PIP3D_FORCE_INLINE const RigidBody *getBody(int i) const { return (i >= 0 && i < bodyCount_) ? bodies_[i] : nullptr; }
-
-                PIP3D_FORCE_INLINE ManifoldPool &getManifoldPool() { return manifoldPool_; }
-                PIP3D_FORCE_INLINE const ManifoldPool &getManifoldPool() const { return manifoldPool_; }
-
-                PIP3D_FORCE_INLINE ContactManifold *getContact(int i) { return (i >= 0 && i < contactCount_) ? activeContacts_[i] : nullptr; }
-                PIP3D_FORCE_INLINE const ContactManifold *getContact(int i) const { return (i >= 0 && i < contactCount_) ? activeContacts_[i] : nullptr; }
-
-                void setGravity(const Vector3 &g)
-                {
-                        gravity = g;
-                        gravityMag_ = g.length();
-                }
-                PIP3D_FORCE_INLINE const Vector3 &getGravity() const { return gravity; }
-                PIP3D_FORCE_INLINE float getGravityMag() const { return gravityMag_; }
-
-                PIP3D_FORCE_INLINE bool isAsyncEnabled() const { return true; }
-
-                void setFixedTimeStep(float dt) { fixedTimeStep = dt; }
-                PIP3D_FORCE_INLINE float getFixedTimeStep() const { return fixedTimeStep; }
-
-                void updateFixed(float frameDelta);
-
-                void interpolateTransforms(float alpha);
-                float getInterpolationAlpha() const;
-
-                PIP3D_FORCE_INLINE bool ensureIdle() { return true; }
-                PIP3D_FORCE_INLINE void releaseIdle() {}
-
-                PIP3D_FORCE_INLINE void finishStep() {}
-
-                bool raycast(const Ray &ray, RaycastHit &outHit,
-                             float maxDistance = FLT_MAX);
-
-                void debugDraw();
+        struct Trig
+        {
+            Body *trigger;
+            Body *other;
+            bool enter;
         };
+        static constexpr int kEvents = 16;
+
+        void join() const;
+        void runSteps(int n);
+        void step();
+        void broadphase();
+        void narrowphase();
+        void islands();
+        void solve();
+        void finish();
+        void syncMeshes();
+        void dispatch();
+        bool grow();
+        bool moreContacts();
+        void reserve(int pairs);
+        static void taskEntry(void *self);
+
+        Body **slots_ = nullptr;
+        uint16_t *sap_ = nullptr;
+        uint16_t slotCap_ = 0, slotEnd_ = 0, count_ = 0, sapCount_ = 0;
+
+        detail::Manifold **blocks_ = nullptr;
+        uint16_t *free_ = nullptr;
+        uint32_t *keys_[2] = {};
+        uint16_t *pairSlot_[2] = {};
+        uint16_t manCap_ = 0, freeCount_ = 0, pairCount_ = 0, pairCap_ = 0, newPairs_ = 0;
+        uint8_t cur_ = 0;
+
+        Joint **joints_ = nullptr;
+        uint16_t jointCount_ = 0, jointCap_ = 0;
+        Rope *ropes_ = nullptr;
+        const StaticBoxes *boxes_ = nullptr;
+
+        Vector3 gravity_{0.0f, -9.81f, 0.0f};
+        float h_ = 1.0f / 60.0f;
+        float acc_ = 0.0f;
+        float alpha_ = 0.0f;
+        float batchTime_ = 0.0f;
+        uint8_t substeps_ = 4;
+        volatile uint8_t pending_ = 0;
+
+        Hit hits_[kEvents];
+        Trig trigs_[kEvents];
+        uint8_t hitCount_ = 0, trigCount_ = 0;
+        void (*onHit_)(const Hit &) = nullptr;
+        void (*onTrigger_)(Body *, Body *, bool) = nullptr;
+
+        PhysicsStats stats_ = {};
+        uint32_t collideUs_ = 0, solveUs_ = 0;
+        detail::os::Task task_;
+        bool taskTried_ = false;
+        uint8_t warned_ = 0;
+        uint16_t dynamic_ = 0;
+
+        struct Move
+        {
+            Body *body;
+            Vector3 position;
+            Quaternion rotation;
+        };
+        Move *moves_ = nullptr;
+        uint8_t moveCount_ = 0, moveCap_ = 0;
+        bool queueMove(Body *b, const Vector3 &p, const Quaternion &q);
+
+        struct Looks final : CopySource
+        {
+            explicit Looks(const PhysicsWorld *w) : world(w) {}
+            int copies() const override { return world->lookCount(); }
+            bool copy(int i, Copy &out) const override { return world->look(i, out); }
+            const PhysicsWorld *world;
+        };
+        Looks looks_{this};
+        int lookCount() const;
+        bool look(int i, Copy &out) const;
+    };
 }

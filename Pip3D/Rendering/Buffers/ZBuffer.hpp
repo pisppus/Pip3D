@@ -4,46 +4,76 @@
 #include <cstring>
 
 #include "Core/Platform.hpp"
+#include "Core/Display.hpp"
+#include "Rendering/Buffers/ZCurve.hpp"
+#include "Rendering/Simd/Common/Pixels.hpp"
 
 namespace pip3D
 {
+    class ZBufferStorage
+    {
+    public:
+        static constexpr uint32_t kPixelCount =
+            static_cast<uint32_t>(SURFACE_WIDTH) * SCREEN_BAND_HEIGHT;
 
-    inline constexpr uint16_t Z_DEPTH_MASK = 0x7FFFu;
-    inline constexpr uint16_t Z_SHADOW_FLAG = 0x8000u;
-    inline constexpr uint16_t Z_DEPTH_MAX = 0x7FFEu;
-    inline constexpr uint16_t Z_CLEAR_VALUE = 0x0000u;
-    inline constexpr uint32_t Z_CLEAR_PACK32 = 0x00000000u;
+        ZBufferStorage() = default;
+        ZBufferStorage(const ZBufferStorage &) = delete;
+        ZBufferStorage &operator=(const ZBufferStorage &) = delete;
 
-    inline constexpr int32_t kZDepthShift = 14;
-    inline constexpr float kZDepthScale = static_cast<float>(1 << kZDepthShift);
+        PIP3D_FORCE_INLINE uint16_t *data() { return pixels; }
 
-    inline constexpr int32_t kWDepthShift = 15;
-    inline constexpr float kWDepthScale = static_cast<float>(1 << kWDepthShift);
+    private:
+        alignas(PIP3D_CACHELINE_SIZE) uint16_t pixels[kPixelCount];
+    };
 
     class ZBuffer
     {
     public:
-        ZBuffer() = default;
-
-        ZBuffer(const ZBuffer &) = delete;
-        ZBuffer &operator=(const ZBuffer &) = delete;
-
-        void clear();
-
-        PIP3D_FORCE_INLINE uint16_t *data() { return storage; }
-        PIP3D_FORCE_INLINE const uint16_t *data() const { return storage; }
-
-        static constexpr uint32_t kPixelCount =
-            static_cast<uint32_t>(SCREEN_WIDTH) * SCREEN_BAND_HEIGHT;
+        static constexpr uint32_t kPixelCount = ZBufferStorage::kPixelCount;
         static constexpr uint32_t kByteSize = kPixelCount * sizeof(uint16_t);
-        static constexpr uint32_t kStride = SCREEN_WIDTH;
+        static constexpr uint32_t kStride = SURFACE_WIDTH;
+        static_assert(kPixelCount % 8 == 0, "a band must be a whole number of 8-pixel groups");
+
+        ZBuffer() = default;
+        explicit ZBuffer(uint16_t *base) noexcept : base_(base) {}
+
+        void bind(uint16_t *base) noexcept { base_ = base; }
+
+        void clear()
+        {
+#if PIP3D_SIMD
+            Simd::fill16(base_, kPixelCount / 8, kZClearDepth);
+#else
+            std::memset(base_, 0, kByteSize);
+#endif
+            shadowEntries = false;
+        }
+
+        PIP3D_FORCE_INLINE uint16_t *data() { return base_; }
+        PIP3D_FORCE_INLINE const uint16_t *data() const { return base_; }
+
+        PIP3D_FORCE_INLINE uint16_t depthAt(int x, int y) const
+        {
+            return base_[static_cast<uint32_t>(y) * kStride + x] & kZDepthMask;
+        }
+
+        float distanceAt(int x, int y) const
+        {
+            const uint32_t d = depthAt(x, y);
+            return d ? g_wBufferScale / zOfCode(d) : 0.0f;
+        }
+
+        bool hidden(int x, int y, float z) const
+        {
+            return depthAt(x, y) > zCode(z);
+        }
+
+        void markShadowEntries() { shadowEntries = true; }
+        bool hasShadowEntries() const { return shadowEntries; }
+        void copyShadowFlag(const ZBuffer &whole) noexcept { shadowEntries = whole.shadowEntries; }
 
     private:
-        alignas(PIP3D_CACHELINE_SIZE) uint16_t storage[kPixelCount];
+        uint16_t *base_ = nullptr;
+        bool shadowEntries = false;
     };
-
-    inline void ZBuffer::clear()
-    {
-        std::memset(storage, 0, kByteSize);
-    }
 }

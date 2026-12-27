@@ -2,22 +2,9 @@
 
 #include "Core/Platform.hpp"
 
-#if PIP3D_TARGET_ESP32
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <freertos/semphr.h>
-#endif
-
-namespace pip3D
+namespace pip3D::detail
 {
     using JobFunc = void (*)(void *userData);
-
-    struct Job
-    {
-        JobFunc func;
-        void *userData;
-    };
-
     class JobSystem
     {
     public:
@@ -25,10 +12,14 @@ namespace pip3D
         static void shutdown();
         static bool submit(JobFunc func, void *userData = nullptr);
         static bool waitAll();
+        static void runTwo(void (*part)(void *userData, int index), void *userData);
+
+        static uint32_t takeSpinCycles();
+
         PIP3D_FORCE_INLINE static bool isEnabled() { return s_running; }
 
     private:
-        static void workerLoop(void *param);
         static volatile bool s_running;
+        static void workerLoop(void *param);
     };
 }

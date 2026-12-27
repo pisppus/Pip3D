@@ -1,0 +1,159 @@
+# Pip3D default configuration (ESP32-S3, ST7796 480x320, no PSRAM)
+# Applied when sdkconfig is generated. Delete sdkconfig after editing this file.
+
+
+# Compiler
+
+# Optimize for speed (-O2): frame rate matters more than binary size
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# Optimize the bootloader for size, it has no effect on frame rate
+CONFIG_BOOTLOADER_COMPILER_OPTIMIZATION_SIZE=y
+# Disable C++ exceptions: saves flash and RAM, the engine does not use them
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+# Disable runtime type information (dynamic_cast, typeid): saves flash
+CONFIG_COMPILER_CXX_RTTI=n
+
+
+# Runtime checks
+# Turned off for speed. Turn them back on while hunting a crash.
+
+# No stack overflow canaries in functions
+CONFIG_COMPILER_STACK_CHECK_MODE_NONE=y
+# Remove assert() from the build
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=y
+# No guard bytes around heap blocks: less RAM, faster allocation
+CONFIG_HEAP_POISONING_DISABLED=y
+
+
+# Memory
+
+# External PSRAM is not used, a frame is built in internal RAM
+CONFIG_SPIRAM=n
+# Keep the slower RTC fast memory out of the heap
+CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n
+
+
+# Flash
+# For quad flash only, modules with octal flash need different settings
+
+# Read flash over 4 data lines: faster code and texture loading
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+# Flash clock 80 MHz
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+
+# CPU and cache
+
+# Run the CPU at its maximum 240 MHz
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# No dynamic frequency scaling, so frame times stay stable
+CONFIG_PM_ENABLE=n
+# 32 KB instruction cache: fewer stalls on code running from flash
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+# 32-byte instruction cache line
+CONFIG_ESP32S3_INSTRUCTION_CACHE_LINE_32B=y
+# 32 KB data cache for textures, meshes and other data in flash
+CONFIG_ESP32S3_DATA_CACHE_32KB=y
+# 64-byte data cache line: better for reading data sequentially
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+
+# FreeRTOS
+
+# Use both cores
+CONFIG_FREERTOS_UNICORE=n
+# 1 ms system tick for finer delays and frame pacing
+CONFIG_FREERTOS_HZ=1000
+# Keep kernel functions in IRAM: faster, costs some RAM
+CONFIG_FREERTOS_IN_IRAM=y
+# Drop old FreeRTOS API names
+CONFIG_FREERTOS_ENABLE_BACKWARD_COMPATIBILITY=n
+# Collect task information, needed for CPU usage statistics
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+# Count CPU time per task for profiling (small overhead)
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+
+# Tasks and watchdog
+
+# Run app_main on the second core, away from system tasks
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
+# app_main stack: 8 KB, the default is too small for rendering
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Run the esp_timer task on the first core
+CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y
+# esp_timer task stack
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=2048
+# FreeRTOS software timer task stack
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048
+# Idle task stack
+CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1024
+# Don't watch the idle tasks: a render loop may never yield
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
+
+
+# Drivers
+# Code in IRAM avoids flash cache misses
+
+# SPI master interrupt (display)
+CONFIG_SPI_MASTER_ISR_IN_IRAM=y
+# SPI slave is not used, don't spend IRAM on it
+CONFIG_SPI_SLAVE_ISR_IN_IRAM=n
+# DMA control functions (display transfers)
+CONFIG_GDMA_CTRL_FUNC_IN_IRAM=y
+# I2C master interrupt (touch)
+CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM=y
+
+
+# Unused subsystems
+
+# No Bluetooth
+CONFIG_BT_ENABLED=n
+# No root certificates for TLS: saves flash
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n
+
+
+# C library
+
+# Smaller printf/scanf without 64-bit and C99 formats.
+# Works with newlib only (ignored by picolibc, the default since ESP-IDF 6.0)
+CONFIG_LIBC_NEWLIB_NANO_FORMAT=y
+
+
+# Logging
+
+# Print only warnings and errors
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+# Same for the bootloader
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+# No color codes in the serial output
+CONFIG_LOG_COLORS=n
+# Print error codes as numbers, without the name table: saves flash
+CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
+
+
+# Partitions
+
+# Built-in partition table with a 1.5 MB app partition
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+
+# Display and renderer
+
+# Display controller: change it to match your panel
+CONFIG_PIPCORE_DISPLAY_ST7796=y
+# Swap pixel bytes: SPI panels expect big-endian RGB565
+CONFIG_PIPCORE_DISPLAY_SWAP=y
+# Render width in pixels
+CONFIG_PIP3D_SCREEN_WIDTH=480
+# Render height in pixels
+CONFIG_PIP3D_SCREEN_HEIGHT=320
+# Split the frame into 8 horizontal bands to save RAM
+CONFIG_PIP3D_SCREEN_BAND_COUNT=8
+# Three band buffers: one can be drawn while another is being sent
+CONFIG_PIP3D_BAND_BUFFERS=3
+# Allow bands to be processed out of order
+CONFIG_PIP3D_BAND_REORDER=y
+# Use the ESP32-S3 vector instructions in hot rendering paths
+CONFIG_PIP3D_SIMD=y
