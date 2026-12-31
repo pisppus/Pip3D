@@ -77,6 +77,7 @@
 #define PIP3D_EJ_SIZE 100
 #define PIP3D_EJ_FIVE 104
 #define PIP3D_EJ_SIX 108
+#define PIP3D_EJ_WHITE 112
 
 #define PIP3D_SL_SIZE 40
 
@@ -179,6 +180,7 @@ namespace pip3D::Simd
         float cam[3];
         float mul[3];
         float oct, normMin, eps, big, big29, tiny, size, five, six;
+        uint32_t white;
     };
 }
 
@@ -230,7 +232,8 @@ namespace pip3D::Simd
                                           offsetof(EnvJob, normMin) == PIP3D_EJ_NORMMIN && offsetof(EnvJob, eps) == PIP3D_EJ_EPS &&
                                           offsetof(EnvJob, big) == PIP3D_EJ_BIG && offsetof(EnvJob, big29) == PIP3D_EJ_BIG29 &&
                                           offsetof(EnvJob, tiny) == PIP3D_EJ_TINY && offsetof(EnvJob, size) == PIP3D_EJ_SIZE &&
-                                          offsetof(EnvJob, five) == PIP3D_EJ_FIVE && offsetof(EnvJob, six) == PIP3D_EJ_SIX));
+                                          offsetof(EnvJob, five) == PIP3D_EJ_FIVE && offsetof(EnvJob, six) == PIP3D_EJ_SIX &&
+                                          offsetof(EnvJob, white) == PIP3D_EJ_WHITE));
     static_assert(sizeof(ShadeLight) == PIP3D_SL_SIZE);
 
     PIP3D_FORCE_INLINE void envView(const EnvJob &job) noexcept

@@ -843,6 +843,8 @@ kernel pip3d_env_view, FLASH, 32
     s32i          a5, a1, 0
     l32i          a3, a2, PIP3D_EJ_PAIRS
     l32i          a4, a2, PIP3D_EJ_COUNT
+    l32i          a6, a2, PIP3D_EJ_STRIDE
+    l32i          a7, a2, PIP3D_EJ_WHITE
     l32i          a8, a2, PIP3D_EJ_NM
     l32i          a9, a2, PIP3D_EJ_XF
     beqz          a4, 99f
@@ -851,9 +853,8 @@ kernel pip3d_env_view, FLASH, 32
     addi          a3, a3, 2
     extui         a13, a12, 8, 8
     extui         a12, a12, 0, 8
-    l32i          a14, a2, PIP3D_EJ_STRIDE
     l32i          a15, a2, PIP3D_EJ_ATTR
-    mull          a14, a14, a13
+    mull          a14, a6, a13
     add           a14, a14, a15
     l16ui         a10, a14, 0
     l32i          a14, a2, PIP3D_EJ_OUT
@@ -1004,6 +1005,7 @@ kernel pip3d_env_view, FLASH, 32
     l32i          a15, a2, PIP3D_EJ_DATA
     addx2         a10, a10, a15
     l16ui         a10, a10, 0
+    bnez          a7, 40f
     extui         a11, a10, 11, 5
     extui         a12, a10, 5, 6
     extui         a10, a10, 0, 5
@@ -1034,6 +1036,7 @@ kernel pip3d_env_view, FLASH, 32
     slli          a11, a11, 5
     or            a10, a10, a11
     or            a10, a10, a12
+40:
     movi          a14, -1
     extui         a14, a14, 0, 16
     bne           a10, a14, 41f

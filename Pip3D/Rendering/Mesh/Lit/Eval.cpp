@@ -477,6 +477,7 @@ namespace pip3D::detail::mesh
             e.size = static_cast<float>(map.size());
             e.five = 31.0f;
             e.six = 63.0f;
+            e.white = j.r == 1.0f && j.g == 1.0f && j.b == 1.0f;
         }
         b.env.pairs = pairs;
         b.env.count = count;

@@ -5,7 +5,7 @@
   <sup>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;▔▔▔▔</sup>
 </p>
 
-# Pip3D 1.0.0 - справочник API
+# Pip3D 1.0.1 - справочник API
 
 **Pip3D - это 3D-движок для ESP32-S3.** Видеокарты у чипа нет, поэтому всю картинку считают два ядра процессора и отправляют на SPI-дисплей. Модели и текстуры, свет и тени, вода и погода, частицы, физика, звук и персонажи - всё уже внутри и подключается одним заголовком. За дисплей и звук отвечает [PipCore](https://github.com/pisppus/PipCore). PSRAM не нужна, а если она есть, движок сам переложит в неё текстуры, отражения и свет крупных мешей для большей производительности.
 

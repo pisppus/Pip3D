@@ -4,7 +4,7 @@
 // and without external memory.
 //
 //   Lighting      moon, lamps, candles and fires path traced ahead of time into the textures
-//   Reflections   parquet mirrored through the depth buffer, completed by cube maps taken in advance
+//   Reflections   baked cube maps on the floor, masked by depth and the rug outlines
 //   Atmosphere    volumetric shafts from the windows with dust inside them, fire, smoke, bloom
 //   Visibility    a room behind a doorway is drawn only while its door is open and only inside the doorway
 //   Physics       hinged doors, a chandelier on a chain of links, crates, bottles and their debris

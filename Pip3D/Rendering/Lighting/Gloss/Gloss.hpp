@@ -2,14 +2,12 @@
 
 #include <cstdint>
 
-#include "Core/Display.hpp"
-#include "Core/Platform.hpp"
 #include "Math/Vector.hpp"
-#include "Resources/CubeMap.hpp"
 
 namespace pip3D
 {
     class Renderer;
+    struct CubeMap;
     struct GlossFloor
     {
         Vector3 corner = Vector3(0.0f, 0.0f, 0.0f);
@@ -17,18 +15,14 @@ namespace pip3D
         const CubeMap *map = nullptr;
         float amount = 0.25f;
         float edge = 0.8f;
-        bool hole = false;
+        bool soft = false;
+        uint8_t probesX = 0, probesZ = 0;
     };
 
-    inline GlossFloor glossFloor(const Vector3 &corner, float sizeX, float sizeZ, const CubeMap *map, float amount = 0.25f)
+    constexpr GlossFloor glossFloor(const Vector3 &corner, float sizeX, float sizeZ, const CubeMap *map,
+                                    float amount = 0.25f, float edge = 0.8f)
     {
-        GlossFloor f;
-        f.corner = corner;
-        f.sizeX = sizeX;
-        f.sizeZ = sizeZ;
-        f.map = map;
-        f.amount = amount;
-        return f;
+        return {corner, sizeX, sizeZ, map, amount, edge};
     }
 
     class Gloss
@@ -39,33 +33,17 @@ namespace pip3D
         void setEnabled(bool on);
         bool isEnabled() const { return enabled_; }
 
-        int add(const GlossFloor &floor)
-        {
-            if (n_ >= kMax)
-                return -1;
-            list_[n_] = floor;
-            return n_++;
-        }
-        GlossFloor *get(int id) { return id >= 0 && id < n_ ? &list_[id] : nullptr; }
-        void clear() { n_ = 0; }
-        int count() const { return n_; }
+        int add(const GlossFloor &floor);
+        bool cut(const Vector3 &corner, float sizeX, float sizeZ);
+        GlossFloor *get(int id) { return const_cast<GlossFloor *>(static_cast<const Gloss &>(*this).get(id)); }
+        const GlossFloor *get(int id) const { return id >= 0 && id < n_ && !(cuts_ & (1u << id)) ? &list_[id] : nullptr; }
+        void clear() { n_ = cuts_ = 0; }
 
     private:
         friend class Renderer;
 
-        GlossFloor list_[kMax];
-        int n_ = 0;
+        GlossFloor list_[kMax]{};
+        uint8_t n_ = 0, cuts_ = 0;
         bool enabled_ = false;
     };
-}
-
-namespace pip3D::detail
-{
-    struct GlossPass
-    {
-        void (*draw)(Renderer &, const GlossFloor *, int);
-        bool (*begin)(Renderer &, const GlossFloor *, int, const DisplayConfig *windows);
-        void (*finish)(int part);
-    };
-    extern const GlossPass *g_gloss;
 }

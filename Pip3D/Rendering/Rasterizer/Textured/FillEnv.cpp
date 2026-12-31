@@ -203,18 +203,16 @@ namespace pip3D
                         zrowY += g.dzy;
                         if (xs > xe)
                             continue;
+                        const uint16_t *const zr = reinterpret_cast<const uint16_t *>(zp);
+                        int live = xs;
+                        int32_t zz = zrowHere + g.dz * live;
+                        while (live <= xe && static_cast<uint16_t>(zz >> kZDepthShift) <= (zr[live] & kZDepthMask))
                         {
-                            const uint16_t *const zr = reinterpret_cast<const uint16_t *>(zp);
-                            int32_t zz = zrowHere + g.dz * xs;
-                            int x = xs;
-                            while (x <= xe && static_cast<uint16_t>(zz >> kZDepthShift) <= (zr[x] & kZDepthMask))
-                            {
-                                zz += g.dz;
-                                ++x;
-                            }
-                            if (x > xe)
-                                continue;
+                            zz += g.dz;
+                            ++live;
                         }
+                        if (live > xe)
+                            continue;
 
                         const float dyr = static_cast<float>(y - e.ry);
                         const float xB = pl.xr + pl.xgy * dyr - pl.xgx * frx;
@@ -244,8 +242,6 @@ namespace pip3D
                         };
 
                         auto emit = [&](int cs, int n, const EnvPoint &q0, const EnvPoint &q1) {
-                            if (cs > xe || cs + n <= xs)
-                                return;
                             const float inv = kInvTable.v[n];
                             const int32_t du = static_cast<int32_t>(static_cast<float>(q1.u - q0.u) * inv);
                             const int32_t dv = static_cast<int32_t>(static_cast<float>(q1.v - q0.v) * inv);
@@ -294,6 +290,8 @@ namespace pip3D
                         };
 
                         auto split = [&](auto &&self, int cs, int n, const EnvPoint &q0, const EnvPoint &q1) -> void {
+                            if (cs > xe || cs + n <= live)
+                                return;
                             if (q0.face == q1.face)
                             {
                                 emit(cs, n, q0, q1);
@@ -312,8 +310,8 @@ namespace pip3D
 
                         int cs = first;
                         const int second = (first + kEnvChunk) & ~7;
-                        if (xs >= second)
-                            cs = second + ((xs - second) & ~(kEnvChunk - 1));
+                        if (live >= second)
+                            cs = second + ((live - second) & ~(kEnvChunk - 1));
                         EnvPoint q0 = lookup(cs);
                         while (cs <= xe)
                         {

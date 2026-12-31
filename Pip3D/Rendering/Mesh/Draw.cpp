@@ -470,10 +470,9 @@ namespace pip3D
                 }
                 const ChunkView fresh = ChunkPool::viewOf(mem, chunk, light);
                 j.cull = cullBackfaces_ && !detail::MeshAccess::cutoutIn(*mesh, chunk.faceOffset, chunk.faceCount);
-                const uint8_t sideBit = static_cast<uint8_t>(1u << s);
                 const BandMask reach = projectChunk(j, instanceProj, chunk, c.pos, fresh,
-                                                    !(ref.culledCounted & sideBit) && (!transient || (ref.span() & earlier) == 0));
-                ref.culledCounted = static_cast<uint8_t>(ref.culledCounted | sideBit);
+                                                    !ref.culledCounted[s] && (!transient || (ref.span() & earlier) == 0));
+                ref.culledCounted[s] = true;
                 ref.bands[s] = static_cast<RefBands>(reach & kAnyBand);
                 if (ref.bands[s] && fresh.lit)
                     memset(fresh.lit, 0xFF, chunk.faceCount * sizeof(uint16_t));

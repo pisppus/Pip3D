@@ -5,7 +5,7 @@
   <sup>▔▔▔▔&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</sup>
 </p>
 
-# Pip3D 1.0.0 - API Reference
+# Pip3D 1.0.1 - API Reference
 
 **Pip3D is a 3D engine for the ESP32-S3.** The chip has no graphics accelerator. Its two CPU cores render the entire image and send it to an SPI display. Models and textures, light and shadows, water and weather, particles, physics, sound and characters are all built in and come with a single header. [PipCore](https://github.com/pisppus/PipCore) handles the display and sound. PSRAM is not required, but if it is present, the engine moves textures, reflection data and lighting for large meshes into it for better performance.
 

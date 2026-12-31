@@ -103,7 +103,7 @@ namespace pip3D
     inline constexpr uint8_t VERSION_MAJOR = 1;
     inline constexpr uint8_t VERSION_MINOR = 0;
     inline constexpr uint8_t VERSION_PATCH = 0;
-    inline constexpr const char *VERSION = "1.0.0";
+    inline constexpr const char *VERSION = "1.0.1";
 
     inline Renderer &renderer()
     {

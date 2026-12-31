@@ -8,7 +8,6 @@
 #pragma once
 
 #include "../Data/CellarRoom.hpp"
-#include "../Data/Cubes.hpp"
 #include "../Data/HallChandelier.hpp"
 #include "../Data/HallDoorLibrary.hpp"
 #include "../Data/HallDoorParlour.hpp"

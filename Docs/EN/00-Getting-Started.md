@@ -7,7 +7,7 @@ The engine requires ESP-IDF 6.0 or later, an ESP32-S3 chip, and a compiler with 
 **Option 1 - from the component registry.** In the application directory:
 
 ```bash
-idf.py add-dependency "pisppus/pip3d^1.0.0"
+idf.py add-dependency "pisppus/pip3d^1.0.1"
 ```
 
 The component manager automatically downloads Pip3D and its PipCore dependency (display and I/O) during the first build.

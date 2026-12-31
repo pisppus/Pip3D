@@ -8,7 +8,8 @@
 #pragma once
 
 #include "../Data/Bullet.hpp"
-#include "../Data/Cubes.hpp"
+#include "../Data/LibraryFloor.hpp"
+#include "../Data/ParlourFloor.hpp"
 #include "Dust.hpp"
 #include "House.hpp"
 
@@ -67,6 +68,7 @@ namespace mansion
             if (sight != sight_)
                 show(r, sight);
             const Vector3 eye = r.getCamera().eye;
+            floorGloss(r.gloss(), sight, eye);
             const bool under = eye.y < 2.1f && eye.z < -4.4f && eye.z > -7.6f && eye.x < 0.0f;
             r.shafts().setDensity(under ? smooth01((-1.45f - eye.x) / 1.6f) : 1.0f);
             dust.update(dt);
@@ -375,14 +377,40 @@ namespace mansion
         {
             sight_ = sight;
             r.shafts().clear();
-            r.gloss().clear();
             for (const Beam &b : kBeams)
                 if ((sight >> b.zone & 1u) && !(sight & kBelow))
                     r.shafts().add(windowShaft(Vector3(b.x, b.y, b.z), Vector3(b.wide, 0.0f, 0.0f), Vector3(0.0f, b.high, 0.0f), b.dir, b.color, b.range, b.power));
+        }
+
+        static void floorGloss(Gloss &gloss, unsigned sight, const Vector3 &eye)
+        {
+            gloss.clear();
+            if (!(sight & ((1u << kLibrary) | (1u << kParlour))))
+                return;
+            constexpr float rugY = 0.012f;
+            const float scale = eye.y > rugY + 1e-4f ? eye.y * fastReciprocal(eye.y - rugY) : 1.0f;
+            const auto rug = [&](float x, float z, float w, float d) {
+                gloss.cut({eye.x + (x - eye.x) * scale, 0.0f, eye.z + (z - eye.z) * scale}, w * scale, d * scale);
+            };
             if (sight >> kLibrary & 1u)
-                r.gloss().add(glossFloor(Vector3(-19.5f, 0.0f, -5.1f), 12.3f, 11.2f, &art::kLibraryCube, 0.10f));
+            {
+                auto floor = glossFloor({-19.39f, 0.0f, -4.99f}, 11.98f, 10.98f, &g_libraryfloorCube, 0.18f);
+                floor.soft = true;
+                floor.probesX = g_libraryfloorProbesX;
+                floor.probesZ = g_libraryfloorProbesZ;
+                gloss.add(floor);
+                rug(-17.7f, -1.25f, 5.0f, 3.5f);
+                rug(-12.6f, -2.25f, 2.7f, 3.6f);
+            }
             if (sight >> kParlour & 1u)
-                r.gloss().add(glossFloor(Vector3(7.2f, 0.0f, -5.1f), 11.3f, 11.2f, &art::kParlourCube, 0.10f));
+            {
+                auto floor = glossFloor({7.41f, 0.0f, -4.99f}, 10.98f, 10.98f, &g_parlourfloorCube, 0.18f);
+                floor.soft = true;
+                floor.probesX = g_parlourfloorProbesX;
+                floor.probesZ = g_parlourfloorProbesZ;
+                gloss.add(floor);
+                rug(10.2f, -2.0f, 5.4f, 2.9f);
+            }
         }
 
         House *house_ = nullptr;

@@ -248,7 +248,6 @@ namespace pip3D::detail::mesh
                     {
                         ref.posBase = static_cast<uint16_t>(posBase);
                         ref.attrBase = static_cast<uint16_t>(attrBase);
-                        ref.culledCounted = 0;
                         for (int s = 0; s < kRenderSides; ++s)
                             ref.resetSide(s);
                         ++list.count;

@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "Rendering/Renderer.hpp"
+#include "Rendering/Lighting/Gloss/Shared.hpp"
 #include "Rendering/Lighting/Shading/Kernel.hpp"
 #include "Rendering/Mesh/Copies.hpp"
 #include "Rendering/Mesh/Face/Clip.hpp"
@@ -144,8 +145,8 @@ namespace pip3D
 
     void Renderer::runPass(bool casters)
     {
-        const bool dual = dual_;
-        setupSides(dual);
+        setupSides(dual_);
+        const bool dual = activeSides_ == 2;
         for (int s = 0; s < activeSides_; ++s)
             sides_[s].pool.reserve();
 
@@ -205,7 +206,7 @@ namespace pip3D
                 split = false;
         }
 
-        const int16_t cut = split ? static_cast<int16_t>(splitX_ & (gloss_.isEnabled() ? ~15 : ~7)) : fullW;
+        const int16_t cut = split ? static_cast<int16_t>(splitX_ & ~7) : fullW;
         activeSides_ = split ? 2 : 1;
         for (int s = 0; s < activeSides_; ++s)
         {
@@ -268,11 +269,13 @@ namespace pip3D
     void Renderer::wholePart(void *self, int part)
     {
         Renderer &r = *static_cast<Renderer *>(self);
+        if (r.glossDone_)
+            detail::gloss::g_pass->enter(part);
         r.drawPassOnSide(part);
         if (r.copiesInPass_)
             r.drawCopiesOnSide(part);
         if (r.glossDone_)
-            detail::g_gloss->finish(part);
+            r.windowBusy_[part] += detail::gloss::g_pass->finish(part);
     }
 
     void Renderer::mergeSideStats()
@@ -428,9 +431,8 @@ namespace pip3D
 
         placementSet_ = &set;
         placementPrints_ = planPlacements(set);
-        const bool dual = dual_;
-        setupSides(dual);
-        if (dual)
+        setupSides(dual_);
+        if (activeSides_ == 2)
             detail::JobSystem::runTwo(&Renderer::placementPart, this);
         else
             drawPlacementsOnSide(0);

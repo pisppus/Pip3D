@@ -1,3 +1,6 @@
+#include <atomic>
+#include <optional>
+
 #include "Rendering/Mesh/Job.hpp"
 #include "Rendering/Mesh/Face/Loop.hpp"
 #include "Rendering/Rasterizer/Solid.hpp"
@@ -33,14 +36,10 @@ namespace pip3D::detail::mesh
             return rh - rl <= kFlat && gh - gl <= 2 * kFlat && bh - bl <= kFlat;
         }
 
-        PIP3D_FORCE_INLINE float extentOf(const Vector3 &p0, const Vector3 &p1, const Vector3 &p2) noexcept
+        PIP3D_FORCE_INLINE bool smallAxis(float a, float b, float c) noexcept
         {
-            const float minX = p0.x < p1.x ? (p0.x < p2.x ? p0.x : p2.x) : (p1.x < p2.x ? p1.x : p2.x);
-            const float maxX = p0.x > p1.x ? (p0.x > p2.x ? p0.x : p2.x) : (p1.x > p2.x ? p1.x : p2.x);
-            const float minY = p0.y < p1.y ? (p0.y < p2.y ? p0.y : p2.y) : (p1.y < p2.y ? p1.y : p2.y);
-            const float maxY = p0.y > p1.y ? (p0.y > p2.y ? p0.y : p2.y) : (p1.y > p2.y ? p1.y : p2.y);
-            const float w = maxX - minX, h = maxY - minY;
-            return w > h ? w : h;
+            const float lo = minf(a, b), hi = maxf(a, b);
+            return maxf(hi, c) - minf(lo, c) <= kEnvSmall;
         }
 
         PIP3D_FORCE_INLINE uint16_t meanColor565(uint32_t a, uint32_t b, uint32_t d) noexcept
@@ -62,7 +61,7 @@ namespace pip3D::detail::mesh
             const InstanceJob &j;
             const ChunkJob &c;
             const uint16_t *lit;
-            const Rasterizer::TexBrush &brush;
+            mutable std::optional<Rasterizer::TexBrush> brush;
             const Rasterizer::detail::FlatBrush &flat;
             const ChunkXform &xf;
             bool pixelsKnown;
@@ -70,14 +69,13 @@ namespace pip3D::detail::mesh
             EnvBatch &batch;
 #endif
 
-            PIP3D_FORCE_INLINE void vertexColors(const uint8_t *f, uint32_t *out) const noexcept
+            static PIP3D_FORCE_INLINE uint16_t loadColor(uint16_t &slot) noexcept
             {
-                uint16_t *slots = j.venv + c.attrBase;
-                out[0] = slots[f[3]];
-                out[1] = slots[f[4]];
-                out[2] = slots[f[5]];
-                if (likely(out[0] != kEnvUnset && out[1] != kEnvUnset && out[2] != kEnvUnset))
-                    return;
+                return std::atomic_ref<uint16_t>(slot).load(std::memory_order_relaxed);
+            }
+
+            PIP3D_NOINLINE void vertexMiss(const uint8_t *f, uint16_t *slots, uint32_t *out) const noexcept
+            {
 #if PIP3D_SIMD
                 if (j.envK >= 1.0f)
                 {
@@ -91,27 +89,35 @@ namespace pip3D::detail::mesh
                     }
                     reflectVertices(j, c, batch, pairs, n);
                     for (int k = 0; k < 3; ++k)
-                        out[k] = slots[f[3 + k]];
+                        out[k] = loadColor(slots[f[3 + k]]);
                     return;
                 }
 #endif
                 for (int k = 0; k < 3; ++k)
                 {
-                    uint16_t &slot = slots[f[3 + k]];
-                    if (slot == kEnvUnset)
-                        slot = envVertexColor(j, c, f[k], f[3 + k]);
-                    out[k] = slot;
+                    if (out[k] == kEnvUnset)
+                    {
+                        auto slot = std::atomic_ref<uint16_t>(slots[f[3 + k]]);
+                        out[k] = slot.load(std::memory_order_relaxed);
+                        if (out[k] == kEnvUnset)
+                        {
+                            const uint16_t color = envVertexColor(j, c, f[k], f[3 + k]);
+                            slot.store(color, std::memory_order_relaxed);
+                            out[k] = color;
+                        }
+                    }
                 }
             }
 
             PIP3D_FORCE_INLINE bool operator()(uint32_t fi, const uint8_t *f, const Vector3 &p0,
                                                const Vector3 &p1, const Vector3 &p2) const noexcept
             {
-                const float ext = extentOf(p0, p1, p2);
-                if (j.venv && ext <= kEnvSmall)
+                if (j.venv && smallAxis(p0.x, p1.x, p2.x) && smallAxis(p0.y, p1.y, p2.y))
                 {
-                    uint32_t corner[3];
-                    vertexColors(f, corner);
+                    uint16_t *const slots = j.venv + c.attrBase;
+                    uint32_t corner[3] = {loadColor(slots[f[3]]), loadColor(slots[f[4]]), loadColor(slots[f[5]])};
+                    if (unlikely(corner[0] == kEnvUnset || corner[1] == kEnvUnset || corner[2] == kEnvUnset))
+                        vertexMiss(f, slots, corner);
                     const uint32_t l0 = corner[0], l1 = corner[1], l2 = corner[2];
                     if (likely(!Rasterizer::detail::g_fogState.enabled))
                     {
@@ -120,12 +126,24 @@ namespace pip3D::detail::mesh
                         return Rasterizer::detail::fillGouraudPacked(p0, p1, p2, j.dst.bandTop, toPacked(l0), toPacked(l1),
                                                                      toPacked(l2), j.dst.frame, j.dst.zbuf, *j.dst.cfg);
                     }
-                    float v0[3], v1[3], v2[3];
-                    unpackLight(toPacked(l0), v0);
-                    unpackLight(toPacked(l1), v1);
-                    unpackLight(toPacked(l2), v2);
-                    return fillSmooth(j.dst, p0, p1, p2, v0, v1, v2);
+                    return fogged(p0, p1, p2, l0, l1, l2);
                 }
+                return pixels(fi, f, p0, p1, p2);
+            }
+
+            PIP3D_NOINLINE bool fogged(const Vector3 &p0, const Vector3 &p1, const Vector3 &p2,
+                                       uint32_t l0, uint32_t l1, uint32_t l2) const noexcept
+            {
+                float v0[3], v1[3], v2[3];
+                unpackLight(toPacked(l0), v0);
+                unpackLight(toPacked(l1), v1);
+                unpackLight(toPacked(l2), v2);
+                return fillSmooth(j.dst, p0, p1, p2, v0, v1, v2);
+            }
+
+            PIP3D_NOINLINE bool pixels(uint32_t fi, const uint8_t *f, const Vector3 &p0,
+                                       const Vector3 &p1, const Vector3 &p2) const noexcept
+            {
                 if (!pixelsKnown)
                 {
                     *j.total -= counts(j, c, c.mask[fi], p0.x, p1.x, p2.x);
@@ -148,7 +166,10 @@ namespace pip3D::detail::mesh
                     reflectAt(j, w[k], n[k], v[k], false);
                 }
                 const uint16_t base = j.envK >= 1.0f ? uint16_t(0) : (lit ? lit[fi] : j.uniformColor);
-                return Rasterizer::detail::TexAccess::fillEnv(brush, v[0], v[1], v[2], envShade(*j.env, j.envK, j.r, j.g, j.b, base));
+                if (!brush)
+                    brush.emplace(Rasterizer::detail::TexAccess::brush(
+                        envTexture(*j.env), j.dst.frame, j.dst.zbuf, *j.dst.cfg, j.dst.bandTop, j.dst.tex));
+                return Rasterizer::detail::TexAccess::fillEnv(*brush, v[0], v[1], v[2], envShade(*j.env, j.envK, j.r, j.g, j.b, base));
             }
         };
     }
@@ -158,14 +179,12 @@ namespace pip3D::detail::mesh
         const bool flatKnown = (j.mode == SHADING_FLAT) && (j.uniform || c.lit);
         if (!j.hasSub && !j.probes && (j.venv || j.envK >= 1.0f || flatKnown))
         {
-            const Rasterizer::TexBrush brush = Rasterizer::detail::TexAccess::brush(
-                envTexture(*j.env), j.dst.frame, j.dst.zbuf, *j.dst.cfg, j.dst.bandTop, j.dst.tex);
             const Rasterizer::detail::FlatBrush flat(j.dst.frame, j.dst.zbuf, *j.dst.cfg, j.dst.bandTop, false);
 #if PIP3D_SIMD
             EnvBatch batch;
-            run(j, c, EnvFace{j, c, j.uniform ? nullptr : c.lit, brush, flat, c.xform(j), j.envK >= 1.0f || flatKnown, batch});
+            run(j, c, EnvFace{j, c, j.uniform ? nullptr : c.lit, {}, flat, c.xform(j), j.envK >= 1.0f || flatKnown, batch});
 #else
-            run(j, c, EnvFace{j, c, j.uniform ? nullptr : c.lit, brush, flat, c.xform(j), j.envK >= 1.0f || flatKnown});
+            run(j, c, EnvFace{j, c, j.uniform ? nullptr : c.lit, {}, flat, c.xform(j), j.envK >= 1.0f || flatKnown});
 #endif
         }
         else

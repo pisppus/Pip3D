@@ -33,7 +33,7 @@
 Для начала понадобятся плата с ESP32-S3 и ESP-IDF версии 6.0 или новее. Движок добавляется в проект одной командой, а [PipCore](https://github.com/pisppus/PipCore), который отвечает за дисплей и звук, подтянется вместе с ним как зависимость.
 
 ```bash
-idf.py add-dependency "pisppus/pip3d^1.0.0"
+idf.py add-dependency "pisppus/pip3d^1.0.1"
 ```
 
 Плата под рукой нужна не всегда, потому что сцену можно запустить и в симуляторе на Windows или Linux. Он лежит в папке `Tools/Simulator`.

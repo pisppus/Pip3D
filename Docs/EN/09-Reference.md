@@ -172,17 +172,19 @@ while (true)
 
 ## PC Communication
 
-Commands from the computer, screenshots, and a custom protocol use the board's console UART. There is one baud rate for everything, matching the ESP-IDF console baud rate (`menuconfig → Component config → ESP System Settings → UART console baud rate`). The log and bootloader use the same port, so no extra configuration is needed. In the simulator, the same calls work through its port.
+PC commands, screenshots, and custom protocols use the board's console port. For UART, all transfers use the ESP-IDF console baud rate (`menuconfig → Component config → ESP System Settings → UART console baud rate`). The log and bootloader use the same port, so no extra configuration is needed. In the simulator, the same calls work through its port.
 
 | Call | Description |
 | --- | --- |
-| `linkOpen(txBuffer = 1024, rxBuffer = 512)` | Enable receiving and transmitting (`printf` continues to work). Calling it again with larger buffers reinstalls the driver |
+| `linkOpen(txBuffer = 1024, rxBuffer = 512)` | Enable receiving and transmitting (`printf` continues to work). Repeat with larger buffers to reinstall the UART driver. |
 | `linkRead(c)` | Put the next received byte into `c`; returns `false` if nothing has arrived (does not wait) |
 | `linkWrite(data, bytes)` | Send bytes |
 | `linkFlush()` | Wait until all data has been sent (before restarting or changing the baud rate) |
-| `linkBaud(baud)` | Change the baud rate while running |
+| `linkBaud(baud)` | Change the UART baud rate while running |
 | `restart()` | Restart the board (exit in the simulator) |
 | `stackFree()` | Free stack space of the current task, in bytes (0 in the simulator) |
+
+With native USB Serial/JTAG as the console, `linkWrite()` stops sending the remaining bytes if the host disconnects or the TX buffer stays full. `linkBaud()` only changes the UART rate.
 
 ```cpp
 linkOpen();

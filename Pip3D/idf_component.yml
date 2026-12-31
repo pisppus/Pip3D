@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 description: "Fast and lightweight 3D engine for ESP32-S3 with software rendering, real-time and baked lighting, effects, physics, characters and spatial audio. Built on PipCore."
 url: "https://github.com/pisppus/pip3D"
 repository: "https://github.com/pisppus/pip3D.git"
@@ -8,6 +8,7 @@ targets:
   - esp32s2
   - esp32s3
   - esp32c6
+  - esp32p4
 tags:
   - 3d-engine
   - game-engine
@@ -22,5 +23,6 @@ tags:
   - simd
 dependencies:
   idf: ">=6.0"
-  pisppus/PipCore:
-    version: "^2.1.0"
+  pisppus/pipcore:
+    version: "^2.1.1"
+    require: public

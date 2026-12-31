@@ -33,7 +33,7 @@ Speed depends mostly on how surfaces are shaded. The figures below were measured
 To get started you need an ESP32-S3 board and ESP-IDF 6.0 or newer. A single command adds the engine to your project, and [PipCore](https://github.com/pisppus/PipCore), which handles the display and sound, comes along as a dependency.
 
 ```bash
-idf.py add-dependency "pisppus/pip3d^1.0.0"
+idf.py add-dependency "pisppus/pip3d^1.0.1"
 ```
 
 You can also run scenes without a board using the Windows and Linux simulator in `Tools/Simulator`.

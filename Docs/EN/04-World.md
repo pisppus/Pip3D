@@ -294,12 +294,9 @@ knot->setReflect(1.0f);                           // chrome
 MeshInstance *ball = new MeshInstance(new Sphere(0.55f, 24));
 ball->setColor(rgb(90, 120, 255));
 ball->setReflect(1.0f);                           // object colour tints the reflection: blue metal
-
-MeshInstance *floor = new MeshInstance(new Plane(40.0f, 40.0f));
-floor->setReflect(0.4f);                          // glossy floor: reflection blended with the regular colour
 ```
 
-Texturing and baked lighting are not rendered on a reflective object because the reflection replaces them.
+`setReflect()` replaces texturing and baked lighting with the reflection. Use [gloss](#glossy-floor) for a textured floor.
 
 | Call | Description |
 | --- | --- |
@@ -339,25 +336,32 @@ python Tools/Utils/Bake/Bake.py reflect main/main.cpp --traced --size 128
 
 ### Glossy Floor
 
-Marble, parquet, and wet asphalt reflect a room without losing their own pattern. `r.gloss()` provides this effect by placing reflections over an already-rendered horizontal floor. Reflections become stronger at grazing angles, like real varnish, and objects on the floor occlude them.
+`r.gloss()` mixes the rendered colour of a horizontal floor with a cube map. The floor texture and baked lighting contribute in proportion to `1 - reflection`. `MeshInstance::setReflect()` follows the normals of an arbitrary mesh and replaces its texture.
 
 ```cpp
-r.gloss().setEnabled(true);
-r.gloss().add(glossFloor(Vector3(-7, 0, -8), 14.0f, 16.0f, &hallCube, 0.2f));   // room map with box
-
-GlossFloor hatch = glossFloor(Vector3(-1, 0, -8), 2.0f, 3.0f, nullptr);
-hatch.hole = true;                             // the floor does not shine here
-r.gloss().add(hatch);
+auto &gloss = r.gloss();
+int floor = gloss.add(glossFloor(Vector3(-7, 0, -8), 14, 16, &hallCube, 0.2f, 0.75f));
+gloss.cut(Vector3(-1, 0, -8), 2, 3); // matte area at the same height
+gloss.setEnabled(true);
 ```
 
 | Call | Description |
 | --- | --- |
-| `glossFloor(corner, sizeX, sizeZ, map, amount = 0.25)` | Floor rectangle: corner, dimensions, room map (`CubeMap` with `box`), and reflection strength when looking down |
-| `r.gloss().setEnabled(bool)`, `isEnabled()` | Enable the pass |
-| `add(floor)`, `get(i)`, `clear()`, `count()` | Up to 8 rectangles, including holes; `add` returns `-1` if there is no room |
-| `r.applyGloss()` | Apply gloss to a band; only needed in a manual loop, immediately after `flushQueue()` |
+| `glossFloor(corner, sizeX, sizeZ, map, amount = 0.25, edge = 0.8)` | Rectangle from `corner` along +X and +Z at `corner.y`. `amount` is the reflection strength looking down, and `edge` is the strength at grazing angles. Both range from 0 to 1. |
+| `add(floor)`, `get(id)` | Register a floor and get its ID, or edit its fields between frames. `add` returns `-1` on failure. `get` returns `nullptr` for an invalid ID. |
+| `cut(corner, sizeX, sizeZ)`, `clear()` | Leave a matte rectangle at the floor height, or clear all entries. `cut` returns `false` for invalid dimensions or a full list. |
+| `setEnabled(bool)`, `isEnabled()` | Enable or check the pass. It starts disabled. |
+| `r.applyGloss()` | Call right after `flushQueue()` in a manual band loop. `drawFrame()` calls it automatically. |
 
-The `edge` field (0.8) sets reflection strength at the most grazing angle, while `hole` turns a rectangle into a cutout. The floor is determined by depth, so a carpet one centimetre thick remains matte even without a cutout.
+A map with `box` accounts for room parallax. Set the room centre, half extents, and cube capture point. Walls on the box boundaries reflect accurately. Objects inside the box are approximated. A map without a box represents distant surroundings. Keep the map alive while the floor uses it.
+
+For a matte floor, use a blurred map (for example, `Cube.py --blur 6`) and set `floor.soft = true` before calling `add(floor)`. `soft` interpolates the reflection colour between screen samples. The floor texture and depth stay at full resolution. Leave `soft` off for sharp reflections.
+
+If furniture is close to the floor, bake a grid of probes. Enable `soft` and set `probesX` and `probesZ` (at least 2 each, with 0 by default for a single map). Place the probes near the surface at the centres of equal floor cells. Gloss blends neighbouring probes based on the point's position on the floor. Each texel in `CubeMap::data` stores values for all probes, first along +X within each row and then along +Z between rows. Face and texel order match an ordinary cube map.
+
+Leave `box` empty for standard directional maps. For a shared projection, enclose the floor with `box`. When baking a texel, find where its ray from the common capture point hits the box. Aim each probe's ray for that texel at the same point. This reduces drift in wall reflections as the camera moves. The box gives an approximate projection for objects inside the room.
+
+Gloss checks the depth of the rendered geometry. Objects in front of the floor occlude the reflection, and `cut` leaves coplanar areas matte. Use non-overlapping rectangles for different materials on the same plane.
 
 ## Billboards and Sprites
 

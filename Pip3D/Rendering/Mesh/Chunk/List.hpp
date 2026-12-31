@@ -32,7 +32,7 @@ namespace pip3D::detail::mesh
         uint8_t slot[kRenderSides];
         RefBands bands[kRenderSides];
         RefBands drawn[kRenderSides];
-        uint8_t culledCounted;
+        bool culledCounted[kRenderSides];
 
         [[nodiscard]] int32_t xMin() const noexcept { return cx0 * kCell; }
         [[nodiscard]] int32_t xMax() const noexcept { return cx1 * kCell + kCell - 1; }
@@ -53,7 +53,7 @@ namespace pip3D::detail::mesh
             slot[s] = kNoSlot;
             bands[s] = span();
             drawn[s] = 0;
-            culledCounted = static_cast<uint8_t>(culledCounted & ~(1u << s));
+            culledCounted[s] = false;
         }
     };
     static_assert(sizeof(ChunkRef) <= 16 + 5 * sizeof(RefBands), "ChunkRef is stored per chunk of every visible instance");
